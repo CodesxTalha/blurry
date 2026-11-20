@@ -299,7 +299,7 @@ def clean_track(track, n):
     unc = np.zeros(n)
     if len(idx) == 0:
         return None, None
-    P[:, 4] = np.where(valid, np.unwrap(np.nan_to_num(P[:, 4])), np.nan)
+    P[idx, 4] = np.unwrap(P[idx, 4])
     for c in range(5):  # linear interpolation inside, hold at the ends
         P[:, c] = np.interp(np.arange(n), idx, P[idx, c])
     # Uncertainty: gap length for interior gaps, distance to nearest detection at the ends.
