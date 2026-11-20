@@ -1,5 +1,5 @@
 mediapipe
-opencv-python
+opencv-contrib-python  # required by mediapipe; superset of opencv-python (includes YuNet)
 numpy
 imageio-ffmpeg
 gradio
