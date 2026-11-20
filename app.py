@@ -44,7 +44,8 @@ def do_process(video, *args, progress=gr.Progress()):
     OUT_DIR.mkdir(exist_ok=True)
     out = OUT_DIR / f"{Path(video).stem}_{s['effect']}_{time.strftime('%H%M%S')}.mp4"
     try:
-        stats = A.process_video(video, out, s, progress=lambda f, m: progress(f, desc=m))
+        stats = A.process_video(video, out, s, progress=lambda f, m: progress(f, desc=m),
+                                track_path=OUT_DIR / (Path(video).stem + ".track.json"))
     except A.NoFaceError as e:
         return None, None, str(e)
     return str(out), str(out), stats["status"]

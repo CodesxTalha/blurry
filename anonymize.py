@@ -481,12 +481,13 @@ def mux_audio(video_only, source, out):
     subprocess.run(cmd, check=True)
 
 
-def process_video(src, out, settings, progress=None, log=print):
-    """Run all 4 passes. Returns stats dict. Raises NoFaceError if no face is ever found."""
+def process_video(src, out, settings, progress=None, log=print, track_path=None):
+    """Run all 4 passes. Returns stats dict. Raises NoFaceError if no face is ever found.
+    The detection track is cached in track_path (default: next to the output)."""
     t0 = time.time()
     src, out = Path(src), Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    track_path = out.with_suffix(".track.json")
+    track_path = Path(track_path) if track_path else out.with_suffix(".track.json")
     p = progress or (lambda f, m: None)
 
     data, cached = load_or_detect(src, track_path, lambda f, m: p(0.6 * f, m))
