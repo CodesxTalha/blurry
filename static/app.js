@@ -66,6 +66,7 @@ function applySettingsToUI() {
   $$(".control[data-for]").forEach((c) => show(c, c.dataset.for === s.effect));
   const mask = s.mask === "oval" ? "face" : (s.mask || "face");
   $$("#mask-seg button").forEach((b) => b.setAttribute("aria-checked", b.dataset.mask === mask));
+  $("#hands").checked = !!s.hands;
   $$(".control[data-mask-for]").forEach((c) => show(c, c.dataset.maskFor === mask));
   $("#mask-note").textContent = mask === "head"
     ? "Hair + face, following the exact outline of the hair, cut at the chin. Slower to export."
@@ -104,6 +105,7 @@ SLIDERS.forEach((id) => {
 });
 $$(".effect").forEach((b) => b.addEventListener("click", () => change({ effect: b.dataset.effect }, { instant: true })));
 $$("#mask-seg button").forEach((b) => b.addEventListener("click", () => change({ mask: b.dataset.mask }, { instant: true })));
+$("#hands").addEventListener("change", (e) => change({ hands: e.target.checked }, { instant: true }));
 $$("#presets button").forEach((b) => b.addEventListener("click", () => change(PRESETS[b.dataset.preset], { instant: true })));
 $$("#swatches button").forEach((b) => b.addEventListener("click", () => change({ color: b.dataset.color }, { instant: true })));
 $("#color").addEventListener("input", (e) => change({ color: e.target.value }));

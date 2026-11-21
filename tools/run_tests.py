@@ -78,12 +78,18 @@ def yunet_hits(path):
     return n
 
 
-def run(clip, mask, effect, blaze, haar=None, skin=None):
+def run(clip, mask, effect, blaze, haar=None, skin=None, hands=False):
     src = ROOT / "test" / f"{clip}.mp4"
     out = OUT / f"{clip}_{mask}_{effect}.mp4"
-    s = dict(SETTINGS, mask=mask, effect=effect)
+    s = dict(SETTINGS, mask=mask, effect=effect, hands=hands)
     cov = {"frames": 0, "strict": 0, "face": 0, "miss": [], "ol_frames": 0, "ol_ok": 0, "ol_miss": [],
-           "skin_worst": 0.0, "skin_bad": []}
+           "skin_worst": 0.0, "skin_bad": [], "h_frames": 0, "h_ok": 0, "h_miss": [], "h_skin_worst": 0.0,
+           "h_skin_bad": []}
+    hand_frames = None
+    if hands:
+        import handmask as HK
+        hand_frames = json.loads((OUT / f"{clip}.hands.json").read_text())["frames"] \
+            if (OUT / f"{clip}.hands.json").exists() else None
     track = A.load_or_detect(src, OUT / f"{clip}.track.json")[0]
 
     def cb(i, frame, m):
@@ -98,6 +104,40 @@ def run(clip, mask, effect, blaze, haar=None, skin=None):
             cov["ol_ok"] += ok
             if not ok:
                 cov["ol_miss"].append(i)
+        if hands and hand_frames is None:
+            pass
+        elif hands:  # every detected hand point inside the mask + hand skin left outside
+            hs = hand_frames[i]
+            if hs:
+                cov["h_frames"] += 1
+                Hh, Ww = m.shape
+                ok = all(m[int(min(max(y, 0), Hh - 1)), int(min(max(x, 0), Ww - 1))] >= 0.5
+                         for h in hs for x, y in h["pts"])
+                cov["h_ok"] += ok
+                if not ok:
+                    cov["h_miss"].append(i)
+                if skin is not None:
+                    tot = out_px = 0
+                    for h in hs:
+                        pts = np.asarray(h["pts"], float)
+                        Mh = HK.crop_transform(pts)
+                        sp = skin.body_skin(frame, Mh) >= 0.5
+                        core = np.zeros(m.shape, np.uint8)
+                        core = HK.hand_core(pts, np.zeros(2), m.shape) > 0
+                        wrist, mid = pts[0], pts[9]
+                        ax = (mid - wrist) / max(np.hypot(*(mid - wrist)), 1e-6)
+                        yy, xx = np.mgrid[0:m.shape[0], 0:m.shape[1]]
+                        sp &= ((xx - wrist[0]) * ax[0] + (yy - wrist[1]) * ax[1]) >= -0.12 * HK.hand_size(pts)
+                        _, lab = cv2.connectedComponents(sp.astype(np.uint8), connectivity=8)
+                        keep = np.unique(lab[core & sp])
+                        sp = np.isin(lab, keep[keep > 0])
+                        tot += int(sp.sum())
+                        out_px += int((sp & (m < 0.5)).sum())
+                    if tot:
+                        pct = 100 * out_px / tot
+                        cov["h_skin_worst"] = max(cov["h_skin_worst"], pct)
+                        if pct > 1.0:
+                            cov["h_skin_bad"].append(i)
         if skin is not None:  # face skin (segmenter) left outside the mask, around every detection
             tot = out_px = 0
             for f in track["frames"][i]:
@@ -156,6 +196,10 @@ def run(clip, mask, effect, blaze, haar=None, skin=None):
             "haar_hits": len(haar_frames), "haar_frames": haar_frames[:10],
             "skin_worst_pct": round(cov["skin_worst"], 2), "skin_bad_frames": len(cov["skin_bad"]),
             "skin_bad": cov["skin_bad"][:15],
+            "hand_frames": cov["h_frames"],
+            "hand_pts_cov": round(100 * cov["h_ok"] / cov["h_frames"], 2) if cov["h_frames"] else None,
+            "hand_miss": cov["h_miss"][:15], "hand_skin_worst_pct": round(cov["h_skin_worst"], 2),
+            "hand_skin_bad_frames": len(cov["h_skin_bad"]), "hand_skin_bad": cov["h_skin_bad"][:15],
             "face_cov": pct(cov["face"]), "strict_cov": pct(cov["strict"]), "gt_frames": cov["frames"],
             "miss_frames": cov["miss"][:10], "fallback": stats["fallback"],
             "outline_cov": round(100 * cov["ol_ok"] / cov["ol_frames"], 2) if cov["ol_frames"] else 100.0,
@@ -179,7 +223,8 @@ def main():
         sys.path.insert(0, str(ROOT / "tools"))
         import skin_check
         skin = skin_check.Skin()
-    args = [a for a in args if a != "--skin"]
+    hands = "--hands" in args
+    args = [a for a in args if a not in ("--skin", "--hands")]
     plan = [p for p in base if all(a in p for a in args)]
     for clip in sorted({p[0] for p in plan}):  # detection once per clip, timed separately
         t = time.time()
@@ -188,7 +233,7 @@ def main():
             print(f"detection {clip}: {len(data['frames']) / (time.time() - t):.1f} fps", flush=True)
     rows = []
     for clip, mask, effect in plan:
-        r = run(clip, mask, effect, blaze, haar, skin)
+        r = run(clip, mask, effect, blaze, haar, skin, hands)
         print(json.dumps(r), flush=True)
         rows.append(r)
     (OUT / "results.json").write_text(json.dumps(rows, indent=1))

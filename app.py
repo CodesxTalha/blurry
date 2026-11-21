@@ -41,6 +41,7 @@ class Settings(BaseModel):
     crf: int = 18
     mask: str = "face"
     edge_margin_px: float = 6
+    hands: bool = False
 
 
 class Req(BaseModel):

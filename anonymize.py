@@ -39,6 +39,8 @@ YUNET_UNCONFIRMED = 0.8  # min YuNet score for a face the landmarker could not c
 TRACK_VERSION = 5
 
 MODEL_URLS = {
+    "hand_landmarker.task": "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+                            "hand_landmarker/float16/1/hand_landmarker.task",
     "selfie_multiclass_256x256.tflite": "https://storage.googleapis.com/mediapipe-models/image_segmenter/"
                                         "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
     "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
@@ -59,7 +61,8 @@ DEFAULTS = {"effect": "pixelate", "margin": 10, "block_size": 10, "blur_strength
             "pad_frames": 0,   # motion padding: also cover the face's position +-N frames (0 = exact)
             "crf": 18,         # output quality (x264 CRF: lower = better/larger)
             "mask": "face",    # "face" (exact face outline), "head" (hair + face cutout), "oval" (legacy)
-            "edge_margin_px": 6}  # head mode: grow the cutout by this many pixels
+            "edge_margin_px": 6,  # head mode: grow the cutout by this many pixels
+            "hands": False}    # also anonymize hands (exact hand shape)
 
 
 class NoFaceError(RuntimeError):
@@ -799,7 +802,8 @@ class Renderer:
                                         0, 255).astype(np.uint8)
         if self.effect == "sticker":
             for it in items:
-                self._paste_sticker(out, it["sticker_ell"])
+                if it.get("sticker_ell") is not None:  # hands get the blurred base only
+                    self._paste_sticker(out, it["sticker_ell"])
         return out
 
     def _pixelate(self, img, face):
@@ -877,6 +881,14 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
     if detected == 0:
         raise NoFaceError(f"WARNING: no face detected anywhere in {src.name}. "
                           "Nothing was exported - check the video (lighting, face size).")
+    hand_tracks = None
+    if settings.get("hands"):
+        import handmask as HK
+        face_frames = [[face_to_ellipse(f) for f in fr] for fr in data["frames"]]
+        hframes = HK.load_or_detect_hands(src, Path(str(track_path).replace(".track.json", "") + ".hands.json"),
+                                          model_path(HK.MODEL), file_signature(src),
+                                          lambda f, m: p(0.6 * f, m), face_frames)
+        hand_tracks = HK.track_hands(hframes, data["fps"])
     p(0.6, "Cleaning track")
     tracks = clean(data)
     base = settings.get("margin", 25) / 100
@@ -893,10 +905,14 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
     writer.send(None)
     fallback = 0
     if settings.get("mask") == "head":
-        fallback = render_head(src, n, tracks, settings, renderer, writer, p, mask_cb)
+        fallback = render_head(src, n, tracks, settings, renderer, writer, p, mask_cb, hand_tracks)
     elif settings.get("mask", "face") == "face":
-        render_face(src, n, tracks, settings, renderer, writer, p, mask_cb)
+        render_face(src, n, tracks, settings, renderer, writer, p, mask_cb, hand_tracks)
     else:
+        hseg = None
+        if hand_tracks is not None:
+            import headmask as HM
+            hseg = HM.HeadSegmenter(model_path(HM.MODEL))
         cap = cv2.VideoCapture(str(src))
         i = 0
         while i < n:
@@ -912,6 +928,10 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
                 mask_cb(i, frame, build_mask(frame.shape, ells, int(max(1, fe * float(
                     settings.get("feather", 6)) / 100)), full=True)[0])
             frame = renderer.apply(frame, ells, cur, face)
+            if hand_tracks is not None:
+                hi = hand_items(frame, hand_tracks[i], hseg, settings)
+                if hi:
+                    frame = renderer.apply_head(frame, hi)
             writer.send(np.ascontiguousarray(frame))
             i += 1
             if i % 10 == 0:
@@ -923,6 +943,7 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
     tmp.unlink(missing_ok=True)
     elapsed = time.time() - t0
     stats = {"frames": n, "detected": detected, "uncertain": uncertain, "faces": len(tracks),
+             "hand_frames": sum(1 for h in hand_tracks if h) if hand_tracks is not None else 0,
              "fps": n / elapsed if elapsed else 0, "seconds": elapsed, "cached": cached,
              "out": str(out), "track": str(track_path), "data": data, "fallback": fallback}
     stats["status"] = (f"{n:,} frames, {uncertain:,} uncertain frames covered with wider margin, "
@@ -959,7 +980,29 @@ def face_parts(S, unc, j, base, glitch=None):
     return core, clip, min_core
 
 
-def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
+def hand_items(frame, hands, seg, settings):
+    """Render items for the hands in one frame: exact hand shape (palm + fingers, extended by
+    skin segmentation up to the wrist), mosaic anchored to each hand."""
+    import handmask as HK
+    import headmask as HM
+    items = []
+    fe = float(settings.get("feather", 6))
+    for pts, interp in hands:
+        s = HK.hand_size(pts)
+        if s < 12:
+            continue
+        M = HK.crop_transform(pts)
+        skin = seg.multi_prob(frame, M, [(HM.BODY_SKIN,)])[0] if seg is not None else None
+        face = 0.75 * s  # block size / blur strength relative to the hand
+        mask, box = HK.hand_mask(pts, frame.shape, skin, M, interp, max(1.0, face * fe / 100) if fe > 0 else 0)
+        if box is None:
+            continue
+        c = np.asarray(pts).mean(0)
+        items.append({"mask": mask, "box": box, "face": face, "anchor": (c[0], c[1]), "sticker_ell": None})
+    return items
+
+
+def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None, hand_tracks=None):
     """Face-outline render pass: the exact face. Core = landmark contour (jaw, chin, cheeks,
     forehead to the hairline), extended by the face-skin segmentation so the edge follows the
     real skin boundary (also on tilted and profile faces). Skin is segmented on a face-centred
@@ -1009,6 +1052,13 @@ def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
             if full is not None:
                 x0, y0, x1, y1 = box
                 full[y0:y1, x0:x1] = np.maximum(full[y0:y1, x0:x1], mask)
+        if hand_tracks is not None:
+            hi = hand_items(frame, hand_tracks[i], seg, settings)
+            items += hi
+            if full is not None:
+                for it in hi:
+                    x0, y0, x1, y1 = it["box"]
+                    full[y0:y1, x0:x1] = np.maximum(full[y0:y1, x0:x1], it["mask"])
         if mask_cb:
             mask_cb(i, frame, full)
         writer.send(np.ascontiguousarray(renderer.apply_head(frame, items) if items else frame))
@@ -1034,7 +1084,7 @@ def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
     seg.close()
 
 
-def render_head(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
+def render_head(src, n, tracks, settings, renderer, writer, p, mask_cb=None, hand_tracks=None):
     """Head-shape render pass. Segments each face on a face-centred crop (crop placement from the
     smoothed track, so crops are stable), averages crops over +-2 frames (motion compensated by
     construction), and composites. Returns how many face-frames fell back to the oval."""
@@ -1090,6 +1140,13 @@ def render_head(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
             if full is not None:
                 x0, y0, x1, y1 = box
                 full[y0:y1, x0:x1] = np.maximum(full[y0:y1, x0:x1], mask)
+        if hand_tracks is not None:
+            hi = hand_items(frame, hand_tracks[i], seg, settings)
+            items += hi
+            if full is not None:
+                for it in hi:
+                    x0, y0, x1, y1 = it["box"]
+                    full[y0:y1, x0:x1] = np.maximum(full[y0:y1, x0:x1], it["mask"])
         if mask_cb:
             mask_cb(i, frame, full)
         out = renderer.apply_head(frame, items) if items else frame
@@ -1147,8 +1204,38 @@ def preview_samples(src):
     return _PREVIEW_CACHE[key]
 
 
+_PREVIEW_HANDS = {}
+
+
+def _preview_hand_items(src, idx, frame, settings):
+    import handmask as HK
+    global _PREVIEW_SEG
+    key = (str(src),) + tuple(file_signature(src).values()) + (idx,)
+    if key not in _PREVIEW_HANDS:
+        if "det" not in _PREVIEW_HANDS:
+            _PREVIEW_HANDS["det"] = HK.HandDetector(model_path(HK.MODEL))
+        faces = [face_to_ellipse(f) for f in next(fs for ix, _, fs in preview_samples(src) if ix == idx)]
+        _PREVIEW_HANDS[key] = [(np.asarray(h["pts"], float), False) for h in _PREVIEW_HANDS["det"](frame, faces)]
+    if _PREVIEW_SEG is None:
+        import headmask as HM
+        _PREVIEW_SEG = HM.HeadSegmenter(model_path(HM.MODEL))
+    return hand_items(frame, _PREVIEW_HANDS[key], _PREVIEW_SEG, settings)
+
+
 def preview(src, settings):
     """Render the effect on start / middle / end frames. Returns BGR images."""
+    images = _preview_faces(src, settings)
+    if settings.get("hands"):
+        renderer = Renderer(settings)
+        out = []
+        for (idx, frame, _), img in zip(preview_samples(src), images):
+            hi = _preview_hand_items(src, idx, frame, settings)
+            out.append(renderer.apply_head(img, hi) if hi else img)
+        images = out
+    return images
+
+
+def _preview_faces(src, settings):
     samples = preview_samples(src)
     renderer = Renderer(settings, content_box(src, None, [f for _, f, _ in samples]))
     base = settings.get("margin", 25) / 100
@@ -1259,13 +1346,15 @@ def main(argv=None):
     ap.add_argument("--crf", type=int, default=cfg["crf"], help="output quality, 14-28 (lower=better)")
     ap.add_argument("--mask", choices=MASKS, default=cfg["mask"],
                     help="face = exact face outline (default); head = hair + face cutout (slower); oval = legacy oval")
+    ap.add_argument("--hands", action=argparse.BooleanOptionalAction, default=cfg.get("hands", False),
+                    help="also anonymize hands (exact hand shape)")
     ap.add_argument("--edge-margin-px", type=float, default=cfg["edge_margin_px"],
                     help="head mode: grow the cutout by this many pixels")
     a = ap.parse_args(argv)
     settings = {"effect": a.effect, "margin": a.margin, "block_size": a.block_size,
                 "blur_strength": a.blur_strength, "color": a.color, "sticker": a.sticker,
                 "feather": a.feather, "pad_frames": a.pad_frames, "crf": a.crf,
-                "mask": a.mask, "edge_margin_px": a.edge_margin_px}
+                "mask": a.mask, "edge_margin_px": a.edge_margin_px, "hands": a.hands}
 
     if a.batch:
         folder = Path(a.batch)

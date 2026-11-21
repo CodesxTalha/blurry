@@ -23,6 +23,26 @@ class Skin:
             base_options=BaseOptions(model_asset_path=A.model_path(HM.MODEL)),
             running_mode=vision.RunningMode.IMAGE, output_confidence_masks=True))
 
+    def body_skin(self, frame, M):
+        """Full-frame body-skin (hands/arms) probability from a crop M (raw + brightened if dark)."""
+        k = float(M[0, 0])
+        side = int(np.ceil(HM.CROP / k)) if k < 1 else None
+        if side:
+            T = np.float32([[1, 0, M[0, 2] / k], [0, 1, M[1, 2] / k]])
+            crop = cv2.resize(cv2.warpAffine(frame, T, (side, side), borderMode=cv2.BORDER_REPLICATE),
+                              (HM.CROP, HM.CROP), interpolation=cv2.INTER_AREA)
+        else:
+            crop = cv2.warpAffine(frame, M, (HM.CROP, HM.CROP), borderMode=cv2.BORDER_REPLICATE)
+
+        def one(img):
+            res = self.seg.segment(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
+            return res.confidence_masks[HM.BODY_SKIN].numpy_view().astype(np.float32).reshape(HM.CROP, HM.CROP)
+        p = one(crop)
+        if crop.mean() < 90:
+            p = np.maximum(p, one(cv2.LUT(crop, HM._GAMMA)))
+        h, w = frame.shape[:2]
+        return cv2.warpAffine(p, M.astype(np.float64), (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
     def face_skin(self, frame, ell):
         """Full-frame face-skin probability around one face (zoomed crop, like head mode)."""
         M = HM.HeadSegmenter.crop_transform(ell)
