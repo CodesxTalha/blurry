@@ -69,7 +69,7 @@ function applySettingsToUI() {
   $$(".control[data-mask-for]").forEach((c) => show(c, c.dataset.maskFor === mask));
   $("#mask-note").textContent = mask === "head"
     ? "Hair + face, following the exact outline of the hair, cut at the chin. Slower to export."
-    : "Exactly the face: jaw, chin, cheeks and forehead up to the hairline.";
+    : "Exactly the face: jaw, chin, cheeks and forehead up to the hairline, following the real skin edge.";
   const known = $$("#swatches button").some((b) => b.dataset.color.toLowerCase() === s.color.toLowerCase());
   $$("#swatches button").forEach((b) => b.setAttribute("aria-checked", b.dataset.color.toLowerCase() === s.color.toLowerCase()));
   $(".custom-color").classList.toggle("active", !known);

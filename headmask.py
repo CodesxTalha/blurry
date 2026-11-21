@@ -53,8 +53,8 @@ class HeadSegmenter:
         x0, y0 = ccx - side / 2, ccy - side / 2
         return np.float32([[k, 0, -x0 * k], [0, k, -y0 * k]])
 
-    def head_prob(self, frame, M):
-        """Head probability (hair + face skin) on the 256x256 crop defined by M (float32 0..1)."""
+    def head_prob(self, frame, M, classes=(HAIR, FACE_SKIN)):
+        """Probability of `classes` (default hair + face skin) on the 256x256 crop given by M."""
         k = float(M[0, 0])
         if k < 1:  # downscale: cut the crop at full resolution, then area-resample (no aliasing)
             side = int(math.ceil(CROP / k))
@@ -63,12 +63,16 @@ class HeadSegmenter:
             crop = cv2.resize(big, (CROP, CROP), interpolation=cv2.INTER_AREA)
         else:
             crop = cv2.warpAffine(frame, M, (CROP, CROP), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        if crop.mean() < 90:  # dark room: dark hair vs dark wall separates much better brightened
-            crop = cv2.LUT(crop, _GAMMA)
+        p = self._prob(crop, classes)
+        if crop.mean() < 90:  # dark room: also segment a brightened copy and keep the union
+            p = np.maximum(p, self._prob(cv2.LUT(crop, _GAMMA), classes))
+        return p
+
+    def _prob(self, crop, classes):
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
         res = self.seg.segment(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
         cm = res.confidence_masks
-        p = cm[HAIR].numpy_view().astype(np.float32) + cm[FACE_SKIN].numpy_view().astype(np.float32)
+        p = sum(cm[c].numpy_view().astype(np.float32) for c in classes)
         return np.clip(p.reshape(CROP, CROP), 0, 1)
 
 
@@ -164,6 +168,66 @@ def head_mask(prob, M, ell_raw, frame_shape, dilate_px, feather_px, safe_poly=No
     else:
         soft = cv2.GaussianBlur(core, (0, 0), 1.0)
     return np.maximum(core, soft), (x0, y0, x1, y1), False
+
+
+def _raster(poly, off, shape):
+    m = np.zeros(shape, np.uint8)
+    cv2.fillPoly(m, [np.round((np.asarray(poly, np.float64) - off) * 16).astype(np.int32)], 1, cv2.LINE_8, 4)
+    return m
+
+
+def skin_face_mask(prob, M, core_polys, clip_poly, frame_shape, dilate_px, feather_px, min_core_polys=None):
+    """Exact face selection: the landmark contour(s) (core, always covered) plus every face-skin
+    pixel connected to it inside clip_poly, so the edge follows the real skin boundary.
+    prob: time-averaged face-skin probability on the crop M. Returns (mask_roi, box, used_skin)."""
+    H, W = frame_shape[:2]
+    pts = np.vstack([clip_poly] + list(core_polys))
+    pad = int(dilate_px + 3 * feather_px + 4)
+    x0 = int(max(0, math.floor(pts[:, 0].min()) - pad))
+    y0 = int(max(0, math.floor(pts[:, 1].min()) - pad))
+    x1 = int(min(W, math.ceil(pts[:, 0].max()) + pad + 1))
+    y1 = int(min(H, math.ceil(pts[:, 1].max()) + pad + 1))
+    if x1 <= x0 or y1 <= y0:
+        return None, None, False
+    rw, rh = x1 - x0, y1 - y0
+    off = np.array([x0, y0], np.float64)
+    A = M.astype(np.float64).copy()
+    A[:, 2] += A[:, 0] * x0 + A[:, 1] * y0
+    p = cv2.warpAffine(prob, A, (rw, rh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                       borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    clip = _raster(clip_poly, off, (rh, rw))
+    core = np.zeros((rh, rw), np.uint8)
+    for cp in core_polys:  # one at a time (fillPoly with several polygons is even-odd)
+        core |= _raster(cp, off, (rh, rw))
+    seg = ((p >= 0.45) & (clip > 0)).astype(np.uint8)
+    # min core: what is kept when the skin reading is reliable (for a detector box without
+    # landmarks, only the inner part of its oval - the skin gives the real face shape)
+    mcore = core
+    if min_core_polys is not None:
+        mcore = np.zeros((rh, rw), np.uint8)
+        for cp in min_core_polys:
+            mcore |= _raster(cp, off, (rh, rw))
+    reliable = ((seg & mcore).sum() / max(1, int(mcore.sum())) >= 0.6
+                and seg.sum() / max(1, int(clip.sum())) <= 0.9)
+    m = mcore | seg if reliable else core
+    if reliable:
+        n_lab, lab = cv2.connectedComponents(m, connectivity=8)
+        if n_lab > 2:  # keep only skin connected to the face (no hands, other people)
+            keep = np.unique(lab[mcore > 0])
+            m = np.isin(lab, keep[keep > 0]).astype(np.uint8)
+        m = _fill_holes(m)
+    m = cv2.dilate(m, np.ones((3, 3), np.uint8))  # +1 px: the edge never falls inside the face
+    if dilate_px >= 1:
+        k = 2 * int(round(dilate_px)) + 1
+        m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    core_f = m.astype(np.float32)
+    if feather_px >= 2:
+        kf = 2 * int(round(feather_px)) + 1
+        grown = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kf, kf))).astype(np.float32)
+        soft = cv2.GaussianBlur(grown, (0, 0), feather_px / 2)
+    else:
+        soft = cv2.GaussianBlur(core_f, (0, 0), 0.7)
+    return np.maximum(core_f, soft), (x0, y0, x1, y1), bool(reliable)
 
 
 def pixelate_anchored(frame, box, block, anchor, mask=None):

@@ -36,7 +36,7 @@ K_SHAPE = 96  # face contour stored as K radii around the face (so it can be int
 PHI = np.linspace(0, 2 * np.pi, K_SHAPE, endpoint=False)
 DETECT_WIDTH = 640
 YUNET_UNCONFIRMED = 0.8  # min YuNet score for a face the landmarker could not confirm
-TRACK_VERSION = 3
+TRACK_VERSION = 4
 
 MODEL_URLS = {
     "selfie_multiclass_256x256.tflite": "https://storage.googleapis.com/mediapipe-models/image_segmenter/"
@@ -158,6 +158,8 @@ class Detector:
         gate = 0.6 if retry else YUNET_UNCONFIRMED  # hard frames: accept weaker unconfirmed boxes
         for c in found:
             face = self._refine(frame_bgr, c["cx"], c["cy"], c["size"], c["rot"])
+            if face is not None:  # tilted head: refit on a crop rotated so the face is upright
+                face = self._upright_refit(frame_bgr, face, c["size"]) or face
             if face is None and c["score"] < gate:
                 continue  # weak box the landmarker can't confirm: likely text/pattern, skip
             if face is None:  # landmarker couldn't read it (e.g. profile): use the box + forehead
@@ -198,6 +200,22 @@ class Detector:
                         "corners": tf([[x, top], [x + bw, top], [x + bw, y + bh], [x, y + bh]]).tolist(),
                         "eyes": tf(r[4:8]).tolist()})
         return out
+
+    def _upright_refit(self, frame, face, size):
+        """The face mesh is most accurate on an upright face. If the head is rolled more than
+        ~12 degrees, run the landmarker again on a crop rotated to make the eyes level."""
+        (lx, ly), (rx, ry) = face["eyes"]
+        roll = math.degrees(math.atan2(ry - ly, rx - lx))
+        if abs(roll) > 90:
+            roll -= math.copysign(180, roll)
+        if abs(roll) < 12:
+            return None
+        p = np.array(face["pts"], float)
+        cx, cy = p[:, 0].mean(), p[:, 1].mean()
+        v = np.array([rx - lx, ry - ly])
+        # pick the rotation sign that levels the eye line in the crop
+        best = min((roll, -roll), key=lambda r: abs(math.atan2(*(cv2.getRotationMatrix2D((0, 0), r, 1.0)[:, :2] @ v)[::-1])))
+        return self._refine(frame, cx, cy, size, best)
 
     def _refine(self, frame, cx, cy, size, rot=0.0):
         """Exact face outline from the landmarker, run on a zoomed square crop around the face,
@@ -897,31 +915,62 @@ def _head_params(S, unc, i, base, settings):
     return raw, dilate
 
 
+def face_parts(S, unc, j, base, glitch=None):
+    """(core contours, clip contour) for a face at frame j. Core = what is always covered: the
+    landmark contour, or for a detector box (no landmarks) the inner part of its oval. Clip = where
+    face skin may extend the mask."""
+    rho = S[j, 10:]
+    ell = S[j, 5:10]
+    m = 1 + margin_for(base, unc[j])
+    box_face = bool(np.all(rho > 0.999))
+    core = [face_polygon(ell, rho, m)]
+    if glitch is not None:
+        core.append(face_polygon(glitch[:5], glitch[5:], m))
+    clip = face_polygon(ell, rho, 1.35 * m)
+    # a box without landmarks: when the skin reading is reliable keep only its inner half
+    min_core = [face_polygon(ell, rho, 0.5)] + core[1:] if box_face else None
+    return core, clip, min_core
+
+
 def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
-    """Face-outline render pass: each face masked by its exact contour (jaw, chin, cheeks,
-    forehead to the hairline), mosaic anchored to the face and averaged only inside the face."""
+    """Face-outline render pass: the exact face. Core = landmark contour (jaw, chin, cheeks,
+    forehead to the hairline), extended by the face-skin segmentation so the edge follows the
+    real skin boundary (also on tilted and profile faces). Skin is segmented on a face-centred
+    crop and averaged over +-2 frames (motion compensated by construction). The mosaic is
+    anchored to the face and averaged only inside the face."""
+    import headmask as HM
+    seg = HM.HeadSegmenter(model_path(HM.MODEL))
     base = settings.get("margin", 25) / 100
     pad = int(settings.get("pad_frames", 0))
+    W2 = 2
     sizes = [filtfilt_ema(2 * np.maximum(S[:, 7], S[:, 8]), 0.08) for S, _, _ in tracks]
+    probs, frames = {}, {}
     cap = cv2.VideoCapture(str(src))
-    i = 0
-    while i < n:
-        ok, frame = cap.read()
-        if not ok:
-            break
+
+    def segment(j, frame):
+        for t, (S, _, active) in enumerate(tracks):
+            if active[j]:
+                M = HM.HeadSegmenter.crop_transform(S[j, :5])
+                probs[(t, j)] = seg.head_prob(frame, M, (HM.FACE_SKIN,)).astype(np.float16)
+
+    def render(i):
+        frame = frames.pop(i)
         items = []
         full = np.zeros(frame.shape[:2], np.float32) if mask_cb else None
         for t, (S, unc, active) in enumerate(tracks):
             if not active[i]:
                 continue
-            polys = [track_polygon(S, unc, j, base) for j in range(max(0, i - pad), min(n, i + pad + 1))
-                     if active[j]]
-            glitch = tracks[t].extra.get(i)
-            if glitch is not None:
-                polys.append(face_polygon(glitch[:5], glitch[5:], 1 + base))
+            win = [probs[(t, j)].astype(np.float32) for j in range(i - W2, i + W2 + 1) if (t, j) in probs]
+            prob = np.maximum(np.mean(win, axis=0), probs[(t, i)].astype(np.float32))  # unsure: cover more
+            core, clip, min_core = face_parts(S, unc, i, base, tracks[t].extra.get(i))
+            for j in range(max(0, i - pad), min(n, i + pad + 1)):  # motion padding
+                if j != i and active[j]:
+                    core.append(track_polygon(S, unc, j, base))
             face = float(sizes[t][i])
-            mask, box = build_mask_poly(frame.shape, polys, max(1.0, face * float(settings.get("feather", 6)) / 100)
-                                        if float(settings.get("feather", 6)) > 0 else 0)
+            fe = float(settings.get("feather", 6))
+            feather = max(1.0, face * fe / 100) if fe > 0 else 0
+            M = HM.HeadSegmenter.crop_transform(S[i, :5])
+            mask, box, _ = HM.skin_face_mask(prob, M, core, clip, frame.shape, 0, feather, min_core)
             if box is None:
                 continue
             m_ = 1 + margin_for(base, unc[i])
@@ -933,10 +982,25 @@ def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
         if mask_cb:
             mask_cb(i, frame, full)
         writer.send(np.ascontiguousarray(renderer.apply_head(frame, items) if items else frame))
-        i += 1
-        if i % 10 == 0:
-            p(0.6 + 0.38 * i / n, f"Rendering {i}/{n}")
+        for key in [k for k in probs if k[1] < i - W2]:
+            del probs[key]
+
+    j = 0
+    while j < n:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frames[j] = frame
+        segment(j, frame)
+        if j - W2 >= 0:
+            render(j - W2)
+        j += 1
+        if j % 5 == 0:
+            p(0.6 + 0.38 * j / n, f"Rendering exact face edges {j}/{n}")
+    for i in sorted(frames):
+        render(i)
     cap.release()
+    seg.close()
 
 
 def render_head(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
@@ -1060,7 +1124,7 @@ def preview(src, settings):
     if settings.get("mask") == "head":
         return _preview_head(src, samples, settings, renderer, base)
     if settings.get("mask", "face") == "face":
-        return _preview_face(samples, settings, renderer, base)
+        return _preview_face(samples, settings, renderer, base, src)
     images = []
     for idx, frame, faces in samples:
         ells = []
@@ -1072,16 +1136,30 @@ def preview(src, settings):
     return images
 
 
-def _preview_face(samples, settings, renderer, base):
+def _preview_face(samples, settings, renderer, base, src=None):
+    import headmask as HM
+    global _PREVIEW_SEG
+    key = (str(src),) + tuple(file_signature(src).values()) if src else ("?",)
     images = []
     for idx, frame, faces in samples:
         items = []
-        for f in faces:
+        for k, f in enumerate(faces):
             e = face_to_ellipse(f)
+            rho = face_shape(f, e)
+            S = np.array([list(e) + list(e) + list(rho)])
+            core, clip, min_core = face_parts(S, np.zeros(1), 0, base)
+            M = HM.HeadSegmenter.crop_transform(e)
+            pk = (key, idx, k, "skin")
+            if pk not in _PREVIEW_PROBS:
+                if _PREVIEW_SEG is None:
+                    _PREVIEW_SEG = HM.HeadSegmenter(model_path(HM.MODEL))
+                if len(_PREVIEW_PROBS) > 60:
+                    _PREVIEW_PROBS.clear()
+                _PREVIEW_PROBS[pk] = _PREVIEW_SEG.head_prob(frame, M, (HM.FACE_SKIN,))
             face = 2 * max(e[2], e[3])
             fe = float(settings.get("feather", 6))
-            mask, box = build_mask_poly(frame.shape, [face_polygon(e, face_shape(f, e), 1 + base)],
-                                        max(1.0, face * fe / 100) if fe > 0 else 0)
+            mask, box, _ = HM.skin_face_mask(_PREVIEW_PROBS[pk], M, core, clip, frame.shape, 0,
+                                             max(1.0, face * fe / 100) if fe > 0 else 0, min_core)
             if box is None:
                 continue
             items.append({"mask": mask, "box": box, "face": face, "anchor": (e[0], e[1]),
