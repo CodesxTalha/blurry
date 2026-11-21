@@ -135,6 +135,15 @@
         </div>
 
         <div class="group">
+          <h3>Shape</h3>
+          <div class="segmented two" id="mask-seg" role="radiogroup" aria-label="Mask shape">
+            <button type="button" data-mask="oval">Face oval</button>
+            <button type="button" data-mask="head">Head cutout</button>
+          </div>
+          <p class="muted small-text" id="mask-note"></p>
+        </div>
+
+        <div class="group">
           <h3>Privacy level</h3>
           <div class="segmented" id="presets" role="radiogroup" aria-label="Privacy level">
             <button type="button" data-preset="balanced">Balanced</button>
@@ -189,6 +198,12 @@
             <input type="range" id="margin" min="0" max="100" step="1">
             <div class="scale"><span>Exact face</span><span>Generous</span></div>
             <p class="muted small-text">0 covers just the face outline (forehead to chin). Raise it to also hide hair and ears.</p>
+          </div>
+
+          <div class="control" data-mask-for="head">
+            <div class="control-head"><label for="edge_margin_px">Cutout margin</label><output id="edge_margin_px-out"></output></div>
+            <input type="range" id="edge_margin_px" min="0" max="20" step="1">
+            <div class="scale"><span>Tight to hair</span><span>Roomy</span></div>
           </div>
 
           <div class="control">

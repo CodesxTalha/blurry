@@ -1,146 +1,126 @@
-"""Automated tests: every clip x effect -> leak check (YuNet on output), coverage check
-(YuNet boxes on the original must lie inside the mask), speed, and contact sheets.
-Usage: python tools/run_tests.py test/input.mp4 test/dark.mp4 ...
+"""Automated tests: leak check, coverage check, speed.
+
+Leak check  = an INDEPENDENT detector (MediaPipe BlazeFace, not used by the pipeline) on every
+              output frame; any face it finds is a leak. YuNet (the pipeline's own detector) is
+              also run on the output and reported separately.
+Coverage    = on every ORIGINAL frame where BlazeFace finds a face: are its eye/nose/mouth
+              keypoints (face) and its whole box (strict) inside the rendered mask (>= 0.5)?
+
+Usage: python tools/run_tests.py [filter words, e.g. head dark]
 """
 import json
 import sys
-import urllib.request
+import time
 from pathlib import Path
 
 import cv2
-import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import anonymize as A  # noqa: E402
 
-YUNET = ROOT / "models" / "face_detection_yunet_2023mar.onnx"
-YUNET_URL = ("https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/"
-             "face_detection_yunet/face_detection_yunet_2023mar.onnx")
-SCORE = 0.6  # stricter than the usual 0.9 demo threshold: more things count as a leak
-OUT = ROOT / "test" / "out"
+OUT = ROOT / "test" / "out" / "suite"
+CLIPS = ["input", "profile", "dark", "motion"]
+SETTINGS = dict(A.DEFAULTS, margin=0, feather=0, block_size=10, pad_frames=0)
+PLAN = ([(c, "oval", "pixelate") for c in CLIPS] +
+        [(c, "head", "pixelate") for c in CLIPS] +
+        [("input", "head", e) for e in ("blur", "solid", "sticker")] +
+        [("dark", "head", e) for e in ("blur", "solid", "sticker")])
 
 
-def yunet(w, h):
-    if not YUNET.exists():
-        urllib.request.urlretrieve(YUNET_URL, YUNET)
-    return cv2.FaceDetectorYN.create(str(YUNET), "", (w, h), SCORE, 0.3, 5000)
+class Blaze:
+    def __init__(self, score=0.5):
+        import mediapipe as mp
+        from mediapipe.tasks.python import BaseOptions, vision
+        self.mp = mp
+        self.det = vision.FaceDetector.create_from_options(vision.FaceDetectorOptions(
+            base_options=BaseOptions(model_asset_path=str(ROOT / "models" / "blaze_face_short_range.tflite")),
+            running_mode=vision.RunningMode.IMAGE, min_detection_confidence=score))
+
+    def __call__(self, bgr):
+        img = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        h, w = bgr.shape[:2]
+        out = []
+        for d in self.det.detect(img).detections:
+            b = d.bounding_box
+            kps = [(k.x * w, k.y * h) for k in d.keypoints[:4]]  # eyes, nose tip, mouth
+            out.append(((b.origin_x, b.origin_y, b.width, b.height), kps, d.categories[0].score))
+        return out
 
 
-def faces(det, frame):
-    _, f = det.detect(frame)
-    return [] if f is None else [tuple(int(v) for v in r[:4]) + (float(r[14]), r[4:14].reshape(5, 2))
-                                 for r in f]
-
-
-def leak_check(path):
+def yunet_hits(path):
     _, _, w, h = A.video_info(path)
-    det = yunet(w, h)
-    cap = cv2.VideoCapture(str(path))
-    leaks, i = [], 0
+    y = cv2.FaceDetectorYN.create(str(ROOT / "models" / "face_detection_yunet_2023mar.onnx"), "", (w, h), 0.6)
+    cap, n = cv2.VideoCapture(str(path)), 0
     while True:
-        ok, fr = cap.read()
+        ok, f = cap.read()
         if not ok:
             break
-        for x, y, bw, bh, s, _ in faces(det, fr):
-            leaks.append({"frame": i, "box": [x, y, bw, bh], "score": round(s, 3)})
+        n += y.detect(f)[1] is not None
+    return n
+
+
+def run(clip, mask, effect, blaze):
+    src = ROOT / "test" / f"{clip}.mp4"
+    out = OUT / f"{clip}_{mask}_{effect}.mp4"
+    s = dict(SETTINGS, mask=mask, effect=effect)
+    cov = {"frames": 0, "strict": 0, "face": 0, "miss": []}
+
+    def cb(i, frame, m):
+        faces = blaze(frame)
+        if not faces:
+            return
+        cov["frames"] += 1
+        H, W = m.shape
+        ok_s = ok_f = True
+        for (x, y, bw, bh), kps, _ in faces:
+            x0, y0, x1, y1 = max(0, x), max(0, y), min(W, x + bw), min(H, y + bh)
+            ok_s &= bool((m[y0:y1, x0:x1] >= 0.5).all())
+            ok_f &= all(m[int(min(max(py, 0), H - 1)), int(min(max(px, 0), W - 1))] >= 0.5 for px, py in kps)
+        cov["strict"] += ok_s
+        cov["face"] += ok_f
+        if not ok_f:
+            cov["miss"].append(i)
+
+    t = time.time()
+    stats = A.process_video(src, out, s, log=lambda m: None, track_path=OUT / f"{clip}.track.json", mask_cb=cb)
+    secs = time.time() - t
+    cap, leak_frames, i = cv2.VideoCapture(str(out)), [], 0
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        if blaze(f):
+            leak_frames.append(i)
         i += 1
-    return leaks, i
-
-
-def coverage_check(src, data, margin):
-    """Per original frame with a YuNet face:
-    strict = every pixel of every YuNet box is covered (mask >= 0.5);
-    face   = all 5 YuNet landmarks (eyes, nose, mouth corners) of every face are covered."""
-    tracks = A.clean(data)
-    n = len(data["frames"])
-    _, _, w, h = A.video_info(src)
-    det = yunet(w, h)
-    cap = cv2.VideoCapture(str(src))
-    with_face = covered = feat = 0
-    misses = []
-    for i in range(n):
-        ok, fr = cap.read()
-        if not ok:
-            break
-        boxes = faces(det, fr)
-        if not boxes:
-            continue
-        with_face += 1
-        ells = A.frame_ellipses(tracks, i, margin / 100, n)
-        face = max(max(e[2], e[3]) for e in ells) * 2 if ells else 0
-        mask, _ = A.build_mask(fr.shape, ells, int(max(3, face * 0.06)), full=True)
-        ok_all = ok_feat = True
-        for x, y, bw, bh, _, lm in boxes:
-            for px, py in lm:
-                px, py = int(min(max(px, 0), w - 1)), int(min(max(py, 0), h - 1))
-                ok_feat &= bool(mask[py, px] >= 0.5)
-            x0, y0 = max(0, x), max(0, y)
-            x1, y1 = min(w, x + bw), min(h, y + bh)
-            if (mask[y0:y1, x0:x1] >= 0.5).mean() < 1.0:   # every box pixel must be covered
-                ok_all = False
-                misses.append(i)
-        covered += ok_all
-        feat += ok_feat
-    pct = (lambda k: 100.0 * k / with_face if with_face else 100.0)
-    return pct(covered), pct(feat), with_face, misses
-
-
-def contact_sheet(paths_by_clip, effect, n_per_clip=3):
-    tiles = []
-    for clip, path in paths_by_clip:
-        _, n, _, _ = A.video_info(path)
-        for k in range(n_per_clip):
-            idx = int((k + 0.5) * n / n_per_clip)
-            fr = A.grab_frame(path, idx)
-            if fr is None:
-                continue
-            fr = cv2.resize(fr, (480, int(480 * fr.shape[0] / fr.shape[1])))
-            cv2.putText(fr, f"{clip} #{idx}", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-            tiles.append(fr)
-    th, tw = tiles[0].shape[:2]
-    cols = 4
-    rows = (len(tiles) + cols - 1) // cols
-    sheet = np.zeros((rows * th, cols * tw, 3), np.uint8)
-    for k, t in enumerate(tiles):
-        r, c = divmod(k, cols)
-        sheet[r * th:r * th + t.shape[0], c * tw:c * tw + tw] = t
-    p = OUT / f"contact_{effect}.jpg"
-    cv2.imwrite(str(p), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return p
+    pct = lambda k: round(100 * k / cov["frames"], 2) if cov["frames"] else 100.0
+    return {"clip": clip, "mask": mask, "effect": effect, "frames": stats["frames"],
+            "leaks": len(leak_frames), "leak_frames": leak_frames[:10], "yunet_hits": yunet_hits(out),
+            "face_cov": pct(cov["face"]), "strict_cov": pct(cov["strict"]), "gt_frames": cov["frames"],
+            "miss_frames": cov["miss"][:10], "fallback": stats["fallback"],
+            "fps": round(stats["frames"] / secs, 1), "cached_track": stats["cached"]}
 
 
 def main():
-    clips = [Path(p) for p in sys.argv[1:] if p not in A.EFFECTS]
-    effects = [e for e in A.EFFECTS if e in sys.argv] or A.EFFECTS  # optional effect filter
     OUT.mkdir(parents=True, exist_ok=True)
-    cfg = dict(A.DEFAULTS)
-    rows, by_effect = [], {e: [] for e in effects}
-    for clip in clips:
-        for eff in effects:
-            out = OUT / f"{clip.stem}_{eff}.mp4"
-            track = out.with_suffix(".track.json")
-            track.unlink(missing_ok=True)  # force fresh detection so fps is end-to-end
-            s = dict(cfg, effect=eff)
-            stats = A.process_video(clip, out, s, log=lambda m: None)
-            leaks, nout = leak_check(out)
-            cov, fcov, nface, misses = coverage_check(clip, stats["data"], s["margin"])
-            row = {"clip": clip.stem, "effect": eff, "frames": stats["frames"], "out_frames": nout,
-                   "uncertain": stats["uncertain"], "leaks": len(leaks), "coverage": round(cov, 2),
-                   "face_coverage": round(fcov, 2),
-                   "yunet_frames": nface, "fps": round(stats["fps"], 1),
-                   "leak_frames": sorted({l["frame"] for l in leaks})[:20], "miss_frames": misses[:20]}
-            print(json.dumps(row), flush=True)
-            rows.append(row)
-            by_effect[eff].append((clip.stem, out))
-    sheets = [str(contact_sheet(v, e)) for e, v in by_effect.items()]
-    (OUT / "results.json").write_text(json.dumps({"rows": rows, "sheets": sheets}, indent=1))
-    print("\n| clip | effect | frames | uncertain | leaks | face coverage % | strict box coverage % | fps |")
-    print("|---|---|---|---|---|---|---|---|")
+    plan = [p for p in PLAN if all(a in p for a in sys.argv[1:])]
+    blaze = Blaze()
+    for clip in sorted({p[0] for p in plan}):  # detection once per clip, timed separately
+        t = time.time()
+        data, cached = A.load_or_detect(ROOT / "test" / f"{clip}.mp4", OUT / f"{clip}.track.json")
+        if not cached:
+            print(f"detection {clip}: {len(data['frames']) / (time.time() - t):.1f} fps", flush=True)
+    rows = []
+    for clip, mask, effect in plan:
+        r = run(clip, mask, effect, blaze)
+        print(json.dumps(r), flush=True)
+        rows.append(r)
+    (OUT / "results.json").write_text(json.dumps(rows, indent=1))
+    print("\n| clip | mask | effect | leaks (BlazeFace) | YuNet hits | face cov % | strict box cov % | oval fallbacks | fps |")
+    print("|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print(f"| {r['clip']} | {r['effect']} | {r['frames']} | {r['uncertain']} | {r['leaks']} "
-              f"| {r['face_coverage']} | {r['coverage']} | {r['fps']} |")
-    print("\nContact sheets:", *sheets, sep="\n  ")
+        print(f"| {r['clip']} | {r['mask']} | {r['effect']} | {r['leaks']} | {r['yunet_hits']} | {r['face_cov']} "
+              f"| {r['strict_cov']} | {r['fallback']} | {r['fps']} |")
 
 
 if __name__ == "__main__":

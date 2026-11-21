@@ -31,11 +31,14 @@ CONFIG_PATH = ROOT / "config.json"
 DEFAULT_STICKER = ROOT / "assets" / "sticker.png"
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
 EFFECTS = ["pixelate", "blur", "solid", "sticker"]
+MASKS = ["oval", "head"]
 DETECT_WIDTH = 640
 YUNET_UNCONFIRMED = 0.8  # min YuNet score for a face the landmarker could not confirm
 TRACK_VERSION = 2
 
 MODEL_URLS = {
+    "selfie_multiclass_256x256.tflite": "https://storage.googleapis.com/mediapipe-models/image_segmenter/"
+                                        "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
     "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
                             "face_landmarker/float16/1/face_landmarker.task",
     "face_detection_yunet_2023mar.onnx": "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/"
@@ -50,7 +53,9 @@ DEFAULTS = {"effect": "pixelate", "margin": 10, "block_size": 10, "blur_strength
             "color": "#000000", "sticker": str(DEFAULT_STICKER),
             "feather": 6,      # border blur: soft edge width, % of face size (0 = hard edge)
             "pad_frames": 0,   # motion padding: also cover the face's position +-N frames (0 = exact)
-            "crf": 18}         # output quality (x264 CRF: lower = better/larger)
+            "crf": 18,         # output quality (x264 CRF: lower = better/larger)
+            "mask": "oval",    # "oval" (face oval) or "head" (hair + face cutout, segmentation)
+            "edge_margin_px": 6}  # head mode: grow the cutout by this many pixels
 
 
 class NoFaceError(RuntimeError):
@@ -507,6 +512,36 @@ class Renderer:
                 self._paste_sticker(out, e)
         return out
 
+    def apply_head(self, frame, items):
+        """Head mode. items: list of dicts {mask, box, face, anchor, sticker_ell}; each face gets
+        its own effect (pixelate grid anchored to that face) composited through its own mask."""
+        import headmask as HM
+        out = frame.copy()
+        for it in items:
+            mask, (x0, y0, x1, y1), face = it["mask"], it["box"], it["face"]
+            if self.content:
+                cx0, cy0, cx1, cy1 = self.content
+                mask = mask.copy()
+                mask[:max(0, cy0 - y0)] = 0
+                mask[max(0, cy1 - y0):] = 0
+                mask[:, :max(0, cx0 - x0)] = 0
+                mask[:, max(0, cx1 - x0):] = 0
+            src = out[y0:y1, x0:x1]
+            if self.effect == "pixelate":
+                block = max(4, int(round(face * self.s.get("block_size", 10) / 100)))
+                fx = HM.pixelate_anchored(out, (x0, y0, x1, y1), block, it["anchor"])
+            elif self.effect == "solid":
+                fx = np.empty_like(src); fx[:] = self.color
+            else:
+                fx = self._blur(src, face)
+            m = mask[:, :, None]
+            out[y0:y1, x0:x1] = np.clip(src.astype(np.float32) * (1 - m) + fx.astype(np.float32) * m,
+                                        0, 255).astype(np.uint8)
+        if self.effect == "sticker":
+            for it in items:
+                self._paste_sticker(out, it["sticker_ell"])
+        return out
+
     def _pixelate(self, img, face):
         block = max(4, int(face * self.s.get("block_size", 10) / 100))
         h, w = img.shape[:2]
@@ -564,7 +599,7 @@ def mux_audio(video_only, source, out):
     subprocess.run(cmd, check=True)
 
 
-def process_video(src, out, settings, progress=None, log=print, track_path=None):
+def process_video(src, out, settings, progress=None, log=print, track_path=None, mask_cb=None):
     """Run all 4 passes. Returns stats dict. Raises NoFaceError if no face is ever found.
     The detection track is cached in track_path (default: next to the output)."""
     t0 = time.time()
@@ -596,21 +631,30 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
                                          output_params=["-crf", str(int(settings.get("crf", 18))),
                                                         "-preset", "veryfast"])
     writer.send(None)
-    cap = cv2.VideoCapture(str(src))
-    i = 0
-    while i < n:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        ells = frame_ellipses(tracks, i, base, n, int(settings.get("pad_frames", 0)))
-        cur = cur_frame_ellipses(tracks, i, base)
-        raw = [2 * max(S[i, 2], S[i, 3]) for S, _, active in tracks if active[i]]
-        frame = renderer.apply(frame, ells, cur, max(raw) if raw else None)
-        writer.send(np.ascontiguousarray(frame))
-        i += 1
-        if i % 10 == 0:
-            p(0.6 + 0.38 * i / n, f"Rendering {i}/{n}")
-    cap.release()
+    fallback = 0
+    if settings.get("mask") == "head":
+        fallback = render_head(src, n, tracks, settings, renderer, writer, p, mask_cb)
+    else:
+        cap = cv2.VideoCapture(str(src))
+        i = 0
+        while i < n:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            ells = frame_ellipses(tracks, i, base, n, int(settings.get("pad_frames", 0)))
+            cur = cur_frame_ellipses(tracks, i, base)
+            raw = [2 * max(S[i, 2], S[i, 3]) for S, _, active in tracks if active[i]]
+            face = max(raw) if raw else None
+            if mask_cb:
+                fe = face or (max(max(e[2], e[3]) for e in ells) * 2 if ells else 0)
+                mask_cb(i, frame, build_mask(frame.shape, ells, int(max(1, fe * float(
+                    settings.get("feather", 6)) / 100)), full=True)[0])
+            frame = renderer.apply(frame, ells, cur, face)
+            writer.send(np.ascontiguousarray(frame))
+            i += 1
+            if i % 10 == 0:
+                p(0.6 + 0.38 * i / n, f"Rendering {i}/{n}")
+        cap.release()
     writer.close()
     p(0.98, "Muxing audio")
     mux_audio(tmp, src, out)
@@ -618,11 +662,98 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
     elapsed = time.time() - t0
     stats = {"frames": n, "detected": detected, "uncertain": uncertain, "faces": len(tracks),
              "fps": n / elapsed if elapsed else 0, "seconds": elapsed, "cached": cached,
-             "out": str(out), "track": str(track_path), "data": data}
+             "out": str(out), "track": str(track_path), "data": data, "fallback": fallback}
     stats["status"] = (f"{n:,} frames, {uncertain:,} uncertain frames covered with wider margin, "
                        f"{stats['fps']:.0f} fps")
+    if settings.get("mask") == "head":
+        stats["status"] += f", head shape fell back to oval on {fallback:,} face-frames"
     p(1.0, "Done")
     return stats
+
+
+def _head_params(S, unc, i, base, settings):
+    """Per-face head-mask parameters at frame i (raw ellipse = exact face this frame)."""
+    raw = S[i, 5:]
+    r = max(raw[2], raw[3])
+    m = margin_for(base, unc[i])
+    dilate = float(settings.get("edge_margin_px", 6)) + m * r
+    return raw, dilate
+
+
+def render_head(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
+    """Head-shape render pass. Segments each face on a face-centred crop (crop placement from the
+    smoothed track, so crops are stable), averages crops over +-2 frames (motion compensated by
+    construction), and composites. Returns how many face-frames fell back to the oval."""
+    import headmask as HM
+    seg = HM.HeadSegmenter(model_path(HM.MODEL))
+    base = settings.get("margin", 25) / 100
+    W2 = 2
+    # stable per-track face size for block size / blur (no block jitter frame to frame)
+    sizes = [filtfilt_ema(2 * np.maximum(S[:, 7], S[:, 8]), 0.08) for S, _, _ in tracks]
+    probs = {}            # (track, frame) -> 256x256 float16 head probability
+    frames = {}           # frame index -> BGR frame (lookahead buffer)
+    fallback = 0
+    cap = cv2.VideoCapture(str(src))
+
+    def segment(j, frame):
+        for t, (S, _, active) in enumerate(tracks):
+            if active[j]:
+                M = HM.HeadSegmenter.crop_transform(S[j, :5])
+                probs[(t, j)] = seg.head_prob(frame, M).astype(np.float16)
+
+    def render(i):
+        nonlocal fallback
+        frame = frames.pop(i)
+        items = []
+        full = np.zeros(frame.shape[:2], np.float32) if mask_cb else None
+        for t, (S, unc, active) in enumerate(tracks):
+            if not active[i]:
+                continue
+            win = [probs[(t, j)].astype(np.float32) for j in range(i - W2, i + W2 + 1) if (t, j) in probs]
+            avg = np.mean(win, axis=0)
+            prob = np.maximum(avg, probs[(t, i)].astype(np.float32))  # when unsure, cover more
+            raw, dilate = _head_params(S, unc, i, base, settings)
+            face = float(sizes[t][i])
+            feather = max(1.0, face * float(settings.get("feather", 6)) / 100)
+            M = HM.HeadSegmenter.crop_transform(S[i, :5])
+            mask, box, fb = HM.head_mask(prob, M, raw, frame.shape, dilate, feather)
+            if fb or mask is None:  # unreliable segmentation: oval for this face on this frame
+                fallback += 1
+                e = (raw[0], raw[1], raw[2] * (1 + margin_for(base, unc[i])),
+                     raw[3] * (1 + margin_for(base, unc[i])), math.degrees(raw[4]))
+                mask, box = build_mask(frame.shape, [e], int(feather))
+                if box is None:
+                    continue
+            m_ = 1 + margin_for(base, unc[i])
+            items.append({"mask": mask, "box": box, "face": face, "anchor": (S[i, 0], S[i, 1]),
+                          "sticker_ell": (S[i, 0], S[i, 1], S[i, 2] * m_, S[i, 3] * m_, math.degrees(S[i, 4]))})
+            if full is not None:
+                x0, y0, x1, y1 = box
+                full[y0:y1, x0:x1] = np.maximum(full[y0:y1, x0:x1], mask)
+        if mask_cb:
+            mask_cb(i, frame, full)
+        out = renderer.apply_head(frame, items) if items else frame
+        writer.send(np.ascontiguousarray(out))
+        for key in [k for k in probs if k[1] < i - W2]:
+            del probs[key]
+
+    j = 0
+    while j < n:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frames[j] = frame
+        segment(j, frame)
+        if j - W2 >= 0:
+            render(j - W2)
+        j += 1
+        if j % 5 == 0:
+            p(0.6 + 0.38 * j / n, f"Rendering head shapes {j}/{n}")
+    for i in sorted(frames):
+        render(i)
+    cap.release()
+    seg.close()
+    return fallback
 
 
 # ---------------------------------------------------------------- preview
@@ -661,6 +792,8 @@ def preview(src, settings):
     samples = preview_samples(src)
     renderer = Renderer(settings, content_box(src, None, [f for _, f, _ in samples]))
     base = settings.get("margin", 25) / 100
+    if settings.get("mask") == "head":
+        return _preview_head(src, samples, settings, renderer, base)
     images = []
     for idx, frame, faces in samples:
         ells = []
@@ -669,6 +802,43 @@ def preview(src, settings):
             ells.append((cx, cy, a * (1 + base), b * (1 + base), math.degrees(th)))
         raw = [2 * max(face_to_ellipse(f)[2:4]) for f in faces]
         images.append(renderer.apply(frame, ells, ells, max(raw) if raw else None))
+    return images
+
+
+_PREVIEW_SEG = None
+_PREVIEW_PROBS = {}  # (video key, frame idx, face idx) -> head probability (settings-independent)
+
+
+def _preview_head(src, samples, settings, renderer, base):
+    import headmask as HM
+    global _PREVIEW_SEG
+    key = (str(src),) + tuple(file_signature(src).values())
+    images = []
+    for idx, frame, faces in samples:
+        items = []
+        for k, f in enumerate(faces):
+            e = face_to_ellipse(f)
+            M = HM.HeadSegmenter.crop_transform(e)
+            pk = (key, idx, k)
+            if pk not in _PREVIEW_PROBS:
+                if _PREVIEW_SEG is None:
+                    _PREVIEW_SEG = HM.HeadSegmenter(model_path(HM.MODEL))
+                if len(_PREVIEW_PROBS) > 60:
+                    _PREVIEW_PROBS.clear()
+                _PREVIEW_PROBS[pk] = _PREVIEW_SEG.head_prob(frame, M)
+            r = max(e[2], e[3])
+            face = 2 * r
+            feather = max(1.0, face * float(settings.get("feather", 6)) / 100)
+            dilate = float(settings.get("edge_margin_px", 6)) + base * r
+            mask, box, fb = HM.head_mask(_PREVIEW_PROBS[pk], M, e, frame.shape, dilate, feather)
+            if fb or mask is None:
+                mask, box = build_mask(frame.shape, [(e[0], e[1], e[2] * (1 + base), e[3] * (1 + base),
+                                                      math.degrees(e[4]))], int(feather))
+                if box is None:
+                    continue
+            items.append({"mask": mask, "box": box, "face": face, "anchor": (e[0], e[1]),
+                          "sticker_ell": (e[0], e[1], e[2] * (1 + base), e[3] * (1 + base), math.degrees(e[4]))})
+        images.append(renderer.apply_head(frame, items) if items else frame.copy())
     return images
 
 
@@ -691,10 +861,15 @@ def main(argv=None):
     ap.add_argument("--pad-frames", type=int, default=cfg["pad_frames"],
                     help="motion padding: also cover the face position +-N frames")
     ap.add_argument("--crf", type=int, default=cfg["crf"], help="output quality, 14-28 (lower=better)")
+    ap.add_argument("--mask", choices=MASKS, default=cfg["mask"],
+                    help="oval = face oval; head = exact hair + face cutout (slower)")
+    ap.add_argument("--edge-margin-px", type=float, default=cfg["edge_margin_px"],
+                    help="head mode: grow the cutout by this many pixels")
     a = ap.parse_args(argv)
     settings = {"effect": a.effect, "margin": a.margin, "block_size": a.block_size,
                 "blur_strength": a.blur_strength, "color": a.color, "sticker": a.sticker,
-                "feather": a.feather, "pad_frames": a.pad_frames, "crf": a.crf}
+                "feather": a.feather, "pad_frames": a.pad_frames, "crf": a.crf,
+                "mask": a.mask, "edge_margin_px": a.edge_margin_px}
 
     if a.batch:
         folder = Path(a.batch)

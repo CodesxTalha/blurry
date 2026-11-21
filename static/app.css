@@ -182,6 +182,7 @@ svg .fill { fill: currentColor; stroke: none; }
 .fx-sticker { background: #ffc828; box-shadow: inset 0 0 0 4px #e68c14; }
 
 .segmented { display: grid; grid-template-columns: repeat(3, 1fr); background: var(--surface-2); padding: 4px; border-radius: 11px; gap: 4px; }
+.segmented.two { grid-template-columns: repeat(2, 1fr); }
 .segmented button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 14px; padding: 7px 4px; border-radius: 8px; cursor: pointer; }
 .segmented button[aria-checked=true] { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
 

@@ -7,7 +7,7 @@ const PRESETS = {
   strong:   { block_size: 15, blur_strength: 8, margin: 25, feather: 8, pad_frames: 1 },
   max:      { block_size: 22, blur_strength: 10, margin: 45, feather: 10, pad_frames: 2 },
 };
-const SLIDERS = ["block_size", "blur_strength", "margin", "feather", "pad_frames", "crf"];
+const SLIDERS = ["block_size", "blur_strength", "margin", "feather", "pad_frames", "crf", "edge_margin_px"];
 
 const state = { settings: {}, defaults: {}, video: null, frames: [], sel: 1,
                 previewBusy: false, previewAgain: false, previewTimer: null, processing: false };
@@ -49,6 +49,7 @@ const LABELS = {
   feather: (v) => (+v ? `${v}%` : "Off"),
   pad_frames: (v) => (+v ? `±${v} frames` : "Off"),
   crf: (v) => (v <= 16 ? "Best" : v <= 20 ? "High" : v <= 24 ? "Medium" : "Small"),
+  edge_margin_px: (v) => `${v} px`,
 };
 
 function paintSlider(id) {
@@ -63,6 +64,12 @@ function applySettingsToUI() {
   SLIDERS.forEach((id) => { $("#" + id).value = s[id]; paintSlider(id); });
   $$(".effect").forEach((b) => b.setAttribute("aria-checked", b.dataset.effect === s.effect));
   $$(".control[data-for]").forEach((c) => show(c, c.dataset.for === s.effect));
+  const mask = s.mask || "oval";
+  $$("#mask-seg button").forEach((b) => b.setAttribute("aria-checked", b.dataset.mask === mask));
+  $$(".control[data-mask-for]").forEach((c) => show(c, c.dataset.maskFor === mask));
+  $("#mask-note").textContent = mask === "head"
+    ? "Follows the exact outline of hair and face, cut at the chin. Slower to export."
+    : "A smooth oval over each face. Fastest.";
   const known = $$("#swatches button").some((b) => b.dataset.color.toLowerCase() === s.color.toLowerCase());
   $$("#swatches button").forEach((b) => b.setAttribute("aria-checked", b.dataset.color.toLowerCase() === s.color.toLowerCase()));
   $(".custom-color").classList.toggle("active", !known);
@@ -96,6 +103,7 @@ SLIDERS.forEach((id) => {
   });
 });
 $$(".effect").forEach((b) => b.addEventListener("click", () => change({ effect: b.dataset.effect }, { instant: true })));
+$$("#mask-seg button").forEach((b) => b.addEventListener("click", () => change({ mask: b.dataset.mask }, { instant: true })));
 $$("#presets button").forEach((b) => b.addEventListener("click", () => change(PRESETS[b.dataset.preset], { instant: true })));
 $$("#swatches button").forEach((b) => b.addEventListener("click", () => change({ color: b.dataset.color }, { instant: true })));
 $("#color").addEventListener("input", (e) => change({ color: e.target.value }));
