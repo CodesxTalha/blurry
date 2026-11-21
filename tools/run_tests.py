@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -48,6 +49,23 @@ class Blaze:
         return out
 
 
+class Haar:
+    """OpenCV's built-in Haar cascades (frontal + profile, both directions): never used by the
+    pipeline, so a fully independent leak detector."""
+    def __init__(self):
+        d = cv2.data.haarcascades
+        self.front = cv2.CascadeClassifier(d + "haarcascade_frontalface_default.xml")
+        self.prof = cv2.CascadeClassifier(d + "haarcascade_profileface.xml")
+
+    def __call__(self, bgr):
+        g = cv2.equalizeHist(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+        ms = (max(40, g.shape[0] // 12),) * 2
+        n = len(self.front.detectMultiScale(g, 1.1, 8, minSize=ms))
+        n += len(self.prof.detectMultiScale(g, 1.1, 8, minSize=ms))
+        n += len(self.prof.detectMultiScale(cv2.flip(g, 1), 1.1, 8, minSize=ms))
+        return n
+
+
 def yunet_hits(path):
     _, _, w, h = A.video_info(path)
     y = cv2.FaceDetectorYN.create(str(ROOT / "models" / "face_detection_yunet_2023mar.onnx"), "", (w, h), 0.6)
@@ -60,11 +78,12 @@ def yunet_hits(path):
     return n
 
 
-def run(clip, mask, effect, blaze):
+def run(clip, mask, effect, blaze, haar=None, skin=None):
     src = ROOT / "test" / f"{clip}.mp4"
     out = OUT / f"{clip}_{mask}_{effect}.mp4"
     s = dict(SETTINGS, mask=mask, effect=effect)
-    cov = {"frames": 0, "strict": 0, "face": 0, "miss": [], "ol_frames": 0, "ol_ok": 0, "ol_miss": []}
+    cov = {"frames": 0, "strict": 0, "face": 0, "miss": [], "ol_frames": 0, "ol_ok": 0, "ol_miss": [],
+           "skin_worst": 0.0, "skin_bad": []}
     track = A.load_or_detect(src, OUT / f"{clip}.track.json")[0]
 
     def cb(i, frame, m):
@@ -79,6 +98,24 @@ def run(clip, mask, effect, blaze):
             cov["ol_ok"] += ok
             if not ok:
                 cov["ol_miss"].append(i)
+        if skin is not None:  # face skin (segmenter) left outside the mask, around every detection
+            tot = out_px = 0
+            for f in track["frames"][i]:
+                e = A.face_to_ellipse(f)
+                sk = (skin.face_skin(frame, e) >= 0.5).astype(np.uint8)
+                core = np.zeros_like(sk)
+                cv2.fillPoly(core, [np.round(A.face_polygon(e, A.face_shape(f, e), 0.8) * 16).astype(np.int32)],
+                             1, cv2.LINE_8, 4)
+                _, lab = cv2.connectedComponents(sk, connectivity=8)
+                keep = np.unique(lab[(core > 0) & (sk > 0)])
+                sk = np.isin(lab, keep[keep > 0])
+                tot += int(sk.sum())
+                out_px += int((sk & (m < 0.5)).sum())
+            if tot:
+                pct = 100 * out_px / tot
+                cov["skin_worst"] = max(cov["skin_worst"], pct)
+                if pct > 1.0:
+                    cov["skin_bad"].append(i)
         faces = blaze(frame)
         if not faces:
             return
@@ -98,10 +135,13 @@ def run(clip, mask, effect, blaze):
     stats = A.process_video(src, out, s, log=lambda m: None, track_path=OUT / f"{clip}.track.json", mask_cb=cb)
     secs = time.time() - t
     cap, leak_frames, i, top, strong = cv2.VideoCapture(str(out)), [], 0, 0.0, 0
+    haar_frames = []
     while True:
         ok, f = cap.read()
         if not ok:
             break
+        if haar is not None and haar(f):
+            haar_frames.append(i)
         found = blaze(f)
         if found:
             leak_frames.append(i)
@@ -113,6 +153,9 @@ def run(clip, mask, effect, blaze):
     return {"clip": clip, "mask": mask, "effect": effect, "frames": stats["frames"],
             "leaks": len(leak_frames), "leak_frames": leak_frames[:10], "yunet_hits": yunet_hits(out),
             "blaze_max": round(top, 2), "blaze_strong": strong,
+            "haar_hits": len(haar_frames), "haar_frames": haar_frames[:10],
+            "skin_worst_pct": round(cov["skin_worst"], 2), "skin_bad_frames": len(cov["skin_bad"]),
+            "skin_bad": cov["skin_bad"][:15],
             "face_cov": pct(cov["face"]), "strict_cov": pct(cov["strict"]), "gt_frames": cov["frames"],
             "miss_frames": cov["miss"][:10], "fallback": stats["fallback"],
             "outline_cov": round(100 * cov["ol_ok"] / cov["ol_frames"], 2) if cov["ol_frames"] else 100.0,
@@ -130,6 +173,14 @@ def main():
         [(c, "face", e) for c in clips for e in ("blur", "solid", "sticker")])
     plan = [p for p in base if all(a in p for a in args)]
     blaze = Blaze()
+    haar = Haar()
+    skin = None
+    if "--skin" in sys.argv:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import skin_check
+        skin = skin_check.Skin()
+    args = [a for a in args if a != "--skin"]
+    plan = [p for p in base if all(a in p for a in args)]
     for clip in sorted({p[0] for p in plan}):  # detection once per clip, timed separately
         t = time.time()
         data, cached = A.load_or_detect(ROOT / "test" / f"{clip}.mp4", OUT / f"{clip}.track.json")
@@ -137,15 +188,15 @@ def main():
             print(f"detection {clip}: {len(data['frames']) / (time.time() - t):.1f} fps", flush=True)
     rows = []
     for clip, mask, effect in plan:
-        r = run(clip, mask, effect, blaze)
+        r = run(clip, mask, effect, blaze, haar, skin)
         print(json.dumps(r), flush=True)
         rows.append(r)
     (OUT / "results.json").write_text(json.dumps(rows, indent=1))
-    print("\n| clip | mask | effect | outline cov % | face cov % | YuNet hits | BlazeFace >=0.8 | oval fallbacks | fps |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print("\n| clip | mask | effect | outline cov % | face cov % | worst skin exposed % | frames >1% skin | Haar hits | YuNet hits | fps |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print(f"| {r['clip']} | {r['mask']} | {r['effect']} | {r['outline_cov']} | {r['face_cov']} | {r['yunet_hits']} "
-              f"| {r['blaze_strong']} | {r['fallback']} | {r['fps']} |")
+        print(f"| {r['clip']} | {r['mask']} | {r['effect']} | {r['outline_cov']} | {r['face_cov']} | {r['skin_worst_pct']} "
+              f"| {r['skin_bad_frames']} | {r['haar_hits']} | {r['yunet_hits']} | {r['fps']} |")
 
 
 if __name__ == "__main__":

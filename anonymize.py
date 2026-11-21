@@ -36,7 +36,7 @@ K_SHAPE = 96  # face contour stored as K radii around the face (so it can be int
 PHI = np.linspace(0, 2 * np.pi, K_SHAPE, endpoint=False)
 DETECT_WIDTH = 640
 YUNET_UNCONFIRMED = 0.8  # min YuNet score for a face the landmarker could not confirm
-TRACK_VERSION = 4
+TRACK_VERSION = 5
 
 MODEL_URLS = {
     "selfie_multiclass_256x256.tflite": "https://storage.googleapis.com/mediapipe-models/image_segmenter/"
@@ -127,9 +127,14 @@ class Detector:
             min_face_presence_confidence=0.5))
         self.yunet = cv2.FaceDetectorYN.create(model_path("face_detection_yunet_2023mar.onnx"), "",
                                                (320, 320), 0.6, 0.3, 50)
+        # third opinion when YuNet finds nothing (faces half hidden by hands, profile, head down)
+        self.blaze = vision.FaceDetector.create_from_options(vision.FaceDetectorOptions(
+            base_options=BaseOptions(model_asset_path=model_path("blaze_face_short_range.tflite")),
+            running_mode=vision.RunningMode.IMAGE, min_detection_confidence=0.5))
 
     def close(self):
         self.landmarker.close()
+        self.blaze.close()
 
     def _yunet(self, img):
         h, w = img.shape[:2]
@@ -154,6 +159,8 @@ class Detector:
                 if found:
                     break
                 found = self._search(small, rot, scale) or self._search(bright, rot, scale)
+            if not found:
+                found = self._blaze(small, scale) or self._blaze(bright, scale)
         faces = []
         gate = 0.6 if retry else YUNET_UNCONFIRMED  # hard frames: accept weaker unconfirmed boxes
         for c in found:
@@ -170,6 +177,23 @@ class Detector:
             f["pts"] = [[round(float(x), 1), round(float(y), 1)] for x, y in f["pts"]]
             f["eyes"] = [[round(float(x), 1), round(float(y), 1)] for x, y in f["eyes"]]
         return faces
+
+    def _blaze(self, img, scale):
+        """MediaPipe BlazeFace candidates (same format as _search), for occluded / turned faces."""
+        h, w = img.shape[:2]
+        res = self.blaze.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB,
+                                              data=np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))))
+        out = []
+        for d in res.detections:
+            b = d.bounding_box
+            x, y, bw, bh = b.origin_x / scale, b.origin_y / scale, b.width / scale, b.height / scale
+            top = y - 0.25 * bh  # BlazeFace's box is brows-to-chin: include the forehead
+            kp = d.keypoints
+            eyes = [[kp[1].x * w / scale, kp[1].y * h / scale], [kp[0].x * w / scale, kp[0].y * h / scale]]
+            out.append({"cx": x + bw / 2, "cy": y + bh / 2, "size": max(bw, bh) * 1.1, "rot": 0,
+                        "score": float(d.categories[0].score),
+                        "corners": [[x, top], [x + bw, top], [x + bw, y + bh], [x, y + bh]], "eyes": eyes})
+        return out
 
     def _search(self, img, rot, scale):
         """YuNet on img rotated by `rot` degrees (canvas grown so nothing is cut off).
@@ -595,7 +619,10 @@ def clean(data, max_gap_s=0.25):
         det[list(t)] = True
         idx = np.flatnonzero(det)
         active = np.zeros(n, bool)
-        active[max(0, idx[0] - hold):min(n, idx[-1] + hold + 1)] = True
+        edge = int(round(data.get("fps", 30) * 2))  # a face seen in the first/last 2 s was there
+        lo = 0 if idx[0] <= edge else max(0, idx[0] - hold)          # from the start / until the end
+        hi = n if idx[-1] >= n - 1 - edge else min(n, idx[-1] + hold + 1)
+        active[lo:hi] = True
         for a, b in zip(idx[:-1], idx[1:]):
             if b - a - 1 <= 2 * hold:
                 continue
