@@ -953,7 +953,7 @@ def face_parts(S, unc, j, base, glitch=None):
     core = [face_polygon(ell, rho, m)]
     if glitch is not None:
         core.append(face_polygon(glitch[:5], glitch[5:], m))
-    clip = face_polygon(ell, rho, 1.35 * m)
+    clip = face_polygon(ell, rho, 1.5 * m)  # room for the ears
     # a box without landmarks: when the skin reading is reliable keep only its inner half
     min_core = [face_polygon(ell, rho, 0.5)] + core[1:] if box_face else None
     return core, clip, min_core
@@ -971,14 +971,16 @@ def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
     pad = int(settings.get("pad_frames", 0))
     W2 = 2
     sizes = [filtfilt_ema(2 * np.maximum(S[:, 7], S[:, 8]), 0.08) for S, _, _ in tracks]
-    probs, frames = {}, {}
+    probs, frames, hands = {}, {}, {}
     cap = cv2.VideoCapture(str(src))
 
     def segment(j, frame):
         for t, (S, _, active) in enumerate(tracks):
             if active[j]:
                 M = HM.HeadSegmenter.crop_transform(S[j, :5])
-                probs[(t, j)] = seg.head_prob(frame, M, (HM.FACE_SKIN,)).astype(np.float16)
+                face_p, hand_p = seg.multi_prob(frame, M, [(HM.FACE_SKIN,), (HM.BODY_SKIN,)])
+                probs[(t, j)] = face_p.astype(np.float16)
+                hands[(t, j)] = hand_p.astype(np.float16)
 
     def render(i):
         frame = frames.pop(i)
@@ -997,7 +999,8 @@ def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
             fe = float(settings.get("feather", 6))
             feather = max(1.0, face * fe / 100) if fe > 0 else 0
             M = HM.HeadSegmenter.crop_transform(S[i, :5])
-            mask, box, _ = HM.skin_face_mask(prob, M, core, clip, frame.shape, 0, feather, min_core)
+            mask, box, _ = HM.skin_face_mask(prob, M, core, clip, frame.shape, 0, feather, min_core,
+                                             occluder=hands[(t, i)].astype(np.float32))
             if box is None:
                 continue
             m_ = 1 + margin_for(base, unc[i])
@@ -1011,6 +1014,7 @@ def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
         writer.send(np.ascontiguousarray(renderer.apply_head(frame, items) if items else frame))
         for key in [k for k in probs if k[1] < i - W2]:
             del probs[key]
+            hands.pop(key, None)
 
     j = 0
     while j < n:
@@ -1182,11 +1186,12 @@ def _preview_face(samples, settings, renderer, base, src=None):
                     _PREVIEW_SEG = HM.HeadSegmenter(model_path(HM.MODEL))
                 if len(_PREVIEW_PROBS) > 60:
                     _PREVIEW_PROBS.clear()
-                _PREVIEW_PROBS[pk] = _PREVIEW_SEG.head_prob(frame, M, (HM.FACE_SKIN,))
+                _PREVIEW_PROBS[pk] = _PREVIEW_SEG.multi_prob(frame, M, [(HM.FACE_SKIN,), (HM.BODY_SKIN,)])
             face = 2 * max(e[2], e[3])
             fe = float(settings.get("feather", 6))
-            mask, box, _ = HM.skin_face_mask(_PREVIEW_PROBS[pk], M, core, clip, frame.shape, 0,
-                                             max(1.0, face * fe / 100) if fe > 0 else 0, min_core)
+            skin_p, hand_p = _PREVIEW_PROBS[pk]
+            mask, box, _ = HM.skin_face_mask(skin_p, M, core, clip, frame.shape, 0,
+                                             max(1.0, face * fe / 100) if fe > 0 else 0, min_core, occluder=hand_p)
             if box is None:
                 continue
             items.append({"mask": mask, "box": box, "face": face, "anchor": (e[0], e[1]),

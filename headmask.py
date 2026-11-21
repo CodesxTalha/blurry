@@ -21,7 +21,7 @@ import numpy as np
 
 CROP = 256
 _GAMMA = (np.linspace(0, 1, 256) ** 0.45 * 255).astype(np.uint8)
-HAIR, FACE_SKIN = 1, 3  # selfie_multiclass classes: 0 bg, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 other
+HAIR, BODY_SKIN, FACE_SKIN = 1, 2, 3  # selfie_multiclass classes: 0 bg, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 other
 MODEL = "selfie_multiclass_256x256.tflite"
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/"
              "float32/latest/selfie_multiclass_256x256.tflite")
@@ -53,8 +53,7 @@ class HeadSegmenter:
         x0, y0 = ccx - side / 2, ccy - side / 2
         return np.float32([[k, 0, -x0 * k], [0, k, -y0 * k]])
 
-    def head_prob(self, frame, M, classes=(HAIR, FACE_SKIN)):
-        """Probability of `classes` (default hair + face skin) on the 256x256 crop given by M."""
+    def _crop(self, frame, M):
         k = float(M[0, 0])
         if k < 1:  # downscale: cut the crop at full resolution, then area-resample (no aliasing)
             side = int(math.ceil(CROP / k))
@@ -63,17 +62,28 @@ class HeadSegmenter:
             crop = cv2.resize(big, (CROP, CROP), interpolation=cv2.INTER_AREA)
         else:
             crop = cv2.warpAffine(frame, M, (CROP, CROP), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        p = self._prob(crop, classes)
-        if crop.mean() < 90:  # dark room: also segment a brightened copy and keep the union
-            p = np.maximum(p, self._prob(cv2.LUT(crop, _GAMMA), classes))
-        return p
+        return crop
 
-    def _prob(self, crop, classes):
+    def head_prob(self, frame, M, classes=(HAIR, FACE_SKIN)):
+        """Probability of `classes` (default hair + face skin) on the 256x256 crop given by M."""
+        crop = self._crop(frame, M)
+        return self._multi(crop, [classes])[0]
+
+    def multi_prob(self, frame, M, groups):
+        """Like head_prob for several class groups at once (one segmentation pass)."""
+        return self._multi(self._crop(frame, M), groups)
+
+    def _multi(self, crop, groups):
+        out = self._probs(crop, groups)
+        if crop.mean() < 90:  # dark room: also segment a brightened copy and keep the union
+            out = [np.maximum(a, b) for a, b in zip(out, self._probs(cv2.LUT(crop, _GAMMA), groups))]
+        return out
+
+    def _probs(self, crop, groups):
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
         res = self.seg.segment(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
-        cm = res.confidence_masks
-        p = sum(cm[c].numpy_view().astype(np.float32) for c in classes)
-        return np.clip(p.reshape(CROP, CROP), 0, 1)
+        cm = [m.numpy_view().astype(np.float32).reshape(CROP, CROP) for m in res.confidence_masks]
+        return [np.clip(sum(cm[c] for c in g), 0, 1) for g in groups]
 
 
 def _ellipse_poly(ell, sx, sy, oy=0.0, chin=None):
@@ -176,7 +186,8 @@ def _raster(poly, off, shape):
     return m
 
 
-def skin_face_mask(prob, M, core_polys, clip_poly, frame_shape, dilate_px, feather_px, min_core_polys=None):
+def skin_face_mask(prob, M, core_polys, clip_poly, frame_shape, dilate_px, feather_px, min_core_polys=None,
+                   occluder=None):
     """Exact face selection: the landmark contour(s) (core, always covered) plus every face-skin
     pixel connected to it inside clip_poly, so the edge follows the real skin boundary.
     prob: time-averaged face-skin probability on the crop M. Returns (mask_roi, box, used_skin)."""
@@ -207,7 +218,12 @@ def skin_face_mask(prob, M, core_polys, clip_poly, frame_shape, dilate_px, feath
         mcore = np.zeros((rh, rw), np.uint8)
         for cp in min_core_polys:
             mcore |= _raster(cp, off, (rh, rw))
-    reliable = ((seg & mcore).sum() / max(1, int(mcore.sum())) >= 0.6
+    seen = seg
+    if occluder is not None:  # a hand over the face hides skin but proves a face is there
+        po = cv2.warpAffine(occluder, A, (rw, rh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                            borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        seen = seg | ((po >= 0.45) & (clip > 0)).astype(np.uint8)
+    reliable = ((seen & mcore).sum() / max(1, int(mcore.sum())) >= 0.6
                 and seg.sum() / max(1, int(clip.sum())) <= 0.9)
     m = mcore | seg if reliable else core
     if reliable:
