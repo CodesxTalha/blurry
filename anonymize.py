@@ -610,10 +610,7 @@ def preview(src, settings):
         for f in faces:
             cx, cy, a, b, th = face_to_ellipse(f)
             ells.append((cx, cy, a * (1 + base), b * (1 + base), math.degrees(th)))
-        img = renderer.apply(frame, ells, ells)
-        label = f"frame {idx}" + ("" if ells else " - NO FACE FOUND HERE")
-        cv2.putText(img, label, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
-        images.append(img)
+        images.append(renderer.apply(frame, ells, ells))
     return images
 
 

@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blurry</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%235b5bd6'/><g fill='white'><rect x='8' y='8' width='6' height='6'/><rect x='18' y='8' width='6' height='6' opacity='.6'/><rect x='8' y='18' width='6' height='6' opacity='.6'/><rect x='18' y='18' width='6' height='6'/></g></svg>">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span class="name">blurry</span>
+    </div>
+    <ol class="steps" aria-label="Progress">
+      <li data-step="1" class="active"><b>1</b> Add video</li>
+      <li data-step="2"><b>2</b> Adjust</li>
+      <li data-step="3"><b>3</b> Export</li>
+    </ol>
+    <span class="local-badge" title="Everything runs on this computer. Nothing is uploaded to the internet.">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5l-8-3Z"/></svg>
+      100% local
+    </span>
+  </header>
+
+  <main class="layout">
+    <!-- ============ STAGE ============ -->
+    <section class="stage" aria-live="polite">
+
+      <!-- Empty state: drop zone -->
+      <label id="dropzone" class="dropzone" for="file-input">
+        <input id="file-input" type="file" accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.m4v" hidden>
+        <div class="dz-icon" aria-hidden="true">
+          <svg viewBox="0 0 48 48"><rect x="6" y="10" width="36" height="28" rx="5"/><path d="M21 19v10l8-5-8-5Z" class="fill"/></svg>
+        </div>
+        <h1>Drop a video to anonymize faces</h1>
+        <p>or <span class="link">browse your files</span> &middot; MP4, MOV, MKV, WEBM, AVI</p>
+        <p class="hint">Faces are found automatically. You'll see a preview before anything is exported.</p>
+      </label>
+
+      <!-- Upload progress -->
+      <div id="uploading" class="card center hidden">
+        <div class="spinner"></div>
+        <p id="upload-text">Uploading...</p>
+        <div class="bar"><span id="upload-bar"></span></div>
+      </div>
+
+      <!-- Editor: before/after preview -->
+      <div id="editor" class="hidden">
+        <div class="file-chip">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9v6l5-3-5-3Z" class="fill"/></svg>
+          <div class="file-meta">
+            <strong id="file-name">video</strong>
+            <span id="file-info"></span>
+          </div>
+          <button id="change-video" class="btn ghost small" type="button">Change video</button>
+        </div>
+
+        <div class="compare" id="compare">
+          <img id="img-before" alt="Original frame">
+          <img id="img-after" alt="Anonymized frame">
+          <div class="compare-line" id="compare-line"><span class="compare-knob" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M9 6 3 12l6 6M15 6l6 6-6 6"/></svg></span></div>
+          <span class="tag left">Original</span>
+          <span class="tag right">Anonymized</span>
+          <input id="compare-range" type="range" min="0" max="100" value="50" aria-label="Drag to compare original and anonymized">
+          <div class="compare-loading hidden" id="preview-loading"><div class="spinner small"></div></div>
+          <div class="noface hidden" id="noface">No face found in this frame</div>
+        </div>
+
+        <div class="thumbs" id="thumbs" role="tablist" aria-label="Preview frames"></div>
+        <p class="muted small-text" id="preview-note">Drag the slider on the image to compare. Changes update the preview instantly.</p>
+      </div>
+
+      <!-- Processing -->
+      <div id="processing" class="card hidden">
+        <h2>Anonymizing <span id="proc-name"></span></h2>
+        <div class="big-progress"><span id="proc-bar"></span></div>
+        <div class="proc-row"><strong id="proc-pct">0%</strong><span id="proc-eta" class="muted"></span></div>
+        <ul class="phases" id="phases">
+          <li data-phase="detect">Finding faces in every frame</li>
+          <li data-phase="clean">Smoothing face tracking</li>
+          <li data-phase="render">Applying the effect</li>
+          <li data-phase="mux">Adding the original audio back</li>
+        </ul>
+        <p class="muted small-text">This runs on your CPU, so longer videos take a while. Your settings are saved for next time.</p>
+      </div>
+
+      <!-- Result -->
+      <div id="result" class="hidden">
+        <div class="result-head">
+          <div class="success-dot" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></svg></div>
+          <div>
+            <h2>Your video is ready</h2>
+            <p class="muted" id="result-status"></p>
+          </div>
+        </div>
+        <video id="result-video" controls playsinline></video>
+        <div class="stats" id="stats"></div>
+        <div class="result-actions">
+          <a id="download" class="btn primary" download>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>
+            Download video
+          </a>
+          <button id="back-to-edit" class="btn" type="button">Adjust &amp; re-export</button>
+          <button id="new-video" class="btn ghost" type="button">Start a new video</button>
+        </div>
+        <p class="muted small-text" id="saved-path"></p>
+      </div>
+
+      <!-- Error -->
+      <div id="error" class="alert hidden" role="alert">
+        <strong>Something went wrong</strong>
+        <p id="error-text"></p>
+        <button class="btn small" type="button" id="error-close">Dismiss</button>
+      </div>
+    </section>
+
+    <!-- ============ SETTINGS PANEL ============ -->
+    <aside class="panel" id="panel" aria-label="Settings">
+      <div class="panel-scroll">
+        <div class="group">
+          <h3>Effect</h3>
+          <div class="effects" role="radiogroup" aria-label="Effect">
+            <button type="button" class="effect" data-effect="pixelate" role="radio">
+              <span class="fx-swatch fx-pixel"></span><span>Pixelate</span></button>
+            <button type="button" class="effect" data-effect="blur" role="radio">
+              <span class="fx-swatch fx-blur"></span><span>Blur</span></button>
+            <button type="button" class="effect" data-effect="solid" role="radio">
+              <span class="fx-swatch fx-solid"></span><span>Solid</span></button>
+            <button type="button" class="effect" data-effect="sticker" role="radio">
+              <span class="fx-swatch fx-sticker"></span><span>Sticker</span></button>
+          </div>
+        </div>
+
+        <div class="group">
+          <h3>Privacy level</h3>
+          <div class="segmented" id="presets" role="radiogroup" aria-label="Privacy level">
+            <button type="button" data-preset="balanced">Balanced</button>
+            <button type="button" data-preset="strong">Strong</button>
+            <button type="button" data-preset="max">Maximum</button>
+          </div>
+          <p class="muted small-text" id="preset-note">Fine-tune below - the preview updates as you go.</p>
+        </div>
+
+        <div class="group">
+          <div class="control" data-for="pixelate">
+            <div class="control-head"><label for="block_size">Pixel size</label><output id="block_size-out"></output></div>
+            <input type="range" id="block_size" min="4" max="40" step="1">
+            <div class="scale"><span>Fine</span><span>Chunky</span></div>
+            <p class="warn hidden" id="pixel-warn">Small pixels can leave faces recognizable.</p>
+          </div>
+
+          <div class="control" data-for="blur">
+            <div class="control-head"><label for="blur_strength">Blur strength</label><output id="blur_strength-out"></output></div>
+            <input type="range" id="blur_strength" min="1" max="10" step="0.5">
+            <div class="scale"><span>Soft</span><span>Heavy</span></div>
+          </div>
+
+          <div class="control" data-for="solid">
+            <div class="control-head"><label>Fill color</label></div>
+            <div class="swatches" id="swatches">
+              <button type="button" data-color="#000000" style="--c:#000000" aria-label="Black"></button>
+              <button type="button" data-color="#ffffff" style="--c:#ffffff" aria-label="White"></button>
+              <button type="button" data-color="#6b7280" style="--c:#6b7280" aria-label="Gray"></button>
+              <button type="button" data-color="#5b5bd6" style="--c:#5b5bd6" aria-label="Indigo"></button>
+              <button type="button" data-color="#e5484d" style="--c:#e5484d" aria-label="Red"></button>
+              <button type="button" data-color="#f5d90a" style="--c:#f5d90a" aria-label="Yellow"></button>
+              <label class="custom-color" title="Custom color"><input type="color" id="color"><span>+</span></label>
+            </div>
+          </div>
+
+          <div class="control" data-for="sticker">
+            <div class="control-head"><label>Sticker image</label></div>
+            <div class="sticker-row">
+              <img id="sticker-img" src="" alt="Current sticker">
+              <div>
+                <label class="btn small" for="sticker-input">Upload PNG</label>
+                <input type="file" id="sticker-input" accept="image/png" hidden>
+                <button type="button" class="btn ghost small" id="sticker-reset">Use default</button>
+                <p class="muted small-text">Transparent PNGs work best. A blur sits underneath, so see-through parts never show the face.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="control">
+            <div class="control-head"><label for="margin">Coverage size</label><output id="margin-out"></output></div>
+            <input type="range" id="margin" min="0" max="100" step="1">
+            <div class="scale"><span>Tight</span><span>Generous</span></div>
+          </div>
+
+          <div class="control">
+            <div class="control-head"><label for="feather">Edge softness</label><output id="feather-out"></output></div>
+            <input type="range" id="feather" min="0" max="30" step="1">
+            <div class="scale"><span>Sharp</span><span>Soft</span></div>
+          </div>
+        </div>
+
+        <details class="group advanced">
+          <summary>Advanced</summary>
+          <div class="control">
+            <div class="control-head"><label for="pad_frames">Motion padding</label><output id="pad_frames-out"></output></div>
+            <input type="range" id="pad_frames" min="0" max="6" step="1">
+            <p class="muted small-text">Also covers where the face was a few frames before and after. Raise it for fast head movement.</p>
+          </div>
+          <div class="control">
+            <div class="control-head"><label for="crf">Video quality</label><output id="crf-out"></output></div>
+            <input type="range" id="crf" min="14" max="28" step="1">
+            <div class="scale"><span>Best (bigger file)</span><span>Smaller file</span></div>
+          </div>
+          <button type="button" class="btn ghost small" id="reset">Reset everything to defaults</button>
+        </details>
+      </div>
+
+      <div class="panel-footer">
+        <button id="process" class="btn primary block" type="button" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h12m0 0-5-5m5 5-5 5"/></svg>
+          Anonymize video
+        </button>
+        <p class="muted small-text center-text" id="process-hint">Add a video to get started</p>
+      </div>
+    </aside>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

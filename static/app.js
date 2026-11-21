@@ -1,0 +1,300 @@
+// Blurry front end: talks to the local FastAPI backend in app.py.
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+
+const PRESETS = {
+  balanced: { block_size: 10, blur_strength: 6, margin: 25, feather: 6, pad_frames: 2 },
+  strong:   { block_size: 15, blur_strength: 8, margin: 35, feather: 8, pad_frames: 3 },
+  max:      { block_size: 22, blur_strength: 10, margin: 50, feather: 10, pad_frames: 5 },
+};
+const SLIDERS = ["block_size", "blur_strength", "margin", "feather", "pad_frames", "crf"];
+
+const state = { settings: {}, defaults: {}, video: null, frames: [], sel: 1,
+                previewBusy: false, previewAgain: false, previewTimer: null, processing: false };
+
+/* ---------------- helpers ---------------- */
+async function api(url, body) {
+  const opts = body instanceof FormData ? { method: "POST", body }
+    : body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  const r = await fetch(url, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || `Request failed (${r.status})`);
+  return data;
+}
+const show = (el, on = true) => el.classList.toggle("hidden", !on);
+const fmtTime = (s) => { s = Math.max(0, Math.round(s)); const m = Math.floor(s / 60); return m ? `${m}m ${s % 60}s` : `${s}s`; };
+function showError(msg) { $("#error-text").textContent = msg; show($("#error")); }
+function setStep(n) {
+  $$(".steps li").forEach((li) => {
+    const k = +li.dataset.step;
+    li.classList.toggle("active", k === n);
+    li.classList.toggle("done", k < n);
+  });
+}
+function view(name) {
+  show($("#dropzone"), name === "drop");
+  show($("#uploading"), name === "uploading");
+  show($("#editor"), name === "editor");
+  show($("#processing"), name === "processing");
+  show($("#result"), name === "result");
+  setStep({ drop: 1, uploading: 1, editor: 2, processing: 3, result: 3 }[name]);
+  show($("#error"), false);
+}
+
+/* ---------------- settings controls ---------------- */
+const LABELS = {
+  block_size: (v) => `${v}%`,
+  blur_strength: (v) => `${v}`,
+  margin: (v) => `+${v}%`,
+  feather: (v) => (+v ? `${v}%` : "Off"),
+  pad_frames: (v) => (+v ? `±${v} frames` : "Off"),
+  crf: (v) => (v <= 16 ? "Best" : v <= 20 ? "High" : v <= 24 ? "Medium" : "Small"),
+};
+
+function paintSlider(id) {
+  const el = $("#" + id), v = +el.value;
+  el.style.setProperty("--fill", `${((v - el.min) / (el.max - el.min)) * 100}%`);
+  $(`#${id}-out`).textContent = LABELS[id](v);
+  if (id === "block_size") show($("#pixel-warn"), v < 8);
+}
+
+function applySettingsToUI() {
+  const s = state.settings;
+  SLIDERS.forEach((id) => { $("#" + id).value = s[id]; paintSlider(id); });
+  $$(".effect").forEach((b) => b.setAttribute("aria-checked", b.dataset.effect === s.effect));
+  $$(".control[data-for]").forEach((c) => show(c, c.dataset.for === s.effect));
+  const known = $$("#swatches button").some((b) => b.dataset.color.toLowerCase() === s.color.toLowerCase());
+  $$("#swatches button").forEach((b) => b.setAttribute("aria-checked", b.dataset.color.toLowerCase() === s.color.toLowerCase()));
+  $(".custom-color").classList.toggle("active", !known);
+  $("#color").value = s.color;
+  $("#sticker-img").src = "/api/sticker-image?path=" + encodeURIComponent(s.sticker || "");
+  markPreset();
+}
+
+function markPreset() {
+  const s = state.settings;
+  const match = Object.entries(PRESETS).find(([, p]) => Object.entries(p).every(([k, v]) => +s[k] === v));
+  $$("#presets button").forEach((b) => b.setAttribute("aria-checked", !!match && b.dataset.preset === match[0]));
+  $("#preset-note").textContent = match
+    ? { balanced: "Good for most videos.", strong: "Stronger effect, wider coverage.", max: "Heaviest effect and widest coverage. Safest for fast movement." }[match[0]]
+    : "Custom settings.";
+}
+
+function change(patch, { instant = false } = {}) {
+  Object.assign(state.settings, patch);
+  applySettingsToUI();
+  schedulePreview(instant ? 0 : 180);
+}
+
+SLIDERS.forEach((id) => {
+  const el = $("#" + id);
+  el.addEventListener("input", () => {
+    state.settings[id] = +el.value;
+    paintSlider(id);
+    markPreset();
+    if (id !== "crf") schedulePreview(180);  // quality doesn't change the preview
+  });
+});
+$$(".effect").forEach((b) => b.addEventListener("click", () => change({ effect: b.dataset.effect }, { instant: true })));
+$$("#presets button").forEach((b) => b.addEventListener("click", () => change(PRESETS[b.dataset.preset], { instant: true })));
+$$("#swatches button").forEach((b) => b.addEventListener("click", () => change({ color: b.dataset.color }, { instant: true })));
+$("#color").addEventListener("input", (e) => change({ color: e.target.value }));
+$("#reset").addEventListener("click", () => change({ ...state.defaults, sticker: null }, { instant: true }));
+
+$("#sticker-input").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const fd = new FormData(); fd.append("file", f);
+  try { const r = await api("/api/sticker", fd); change({ sticker: r.path }, { instant: true }); }
+  catch (err) { showError(err.message); }
+  e.target.value = "";
+});
+$("#sticker-reset").addEventListener("click", () => change({ sticker: null }, { instant: true }));
+
+/* ---------------- upload ---------------- */
+const dz = $("#dropzone");
+["dragenter", "dragover"].forEach((ev) => window.addEventListener(ev, (e) => {
+  e.preventDefault();
+  if (!state.processing && !$("#dropzone").classList.contains("hidden")) dz.classList.add("drag");
+}));
+["dragleave", "drop"].forEach((ev) => window.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("drag"); }));
+window.addEventListener("drop", (e) => {
+  const f = e.dataTransfer?.files?.[0];
+  if (f && !state.processing) uploadFile(f);
+});
+$("#file-input").addEventListener("change", (e) => { if (e.target.files[0]) uploadFile(e.target.files[0]); e.target.value = ""; });
+$("#change-video").addEventListener("click", () => $("#file-input").click());
+$("#new-video").addEventListener("click", () => $("#file-input").click());
+
+function uploadFile(file) {
+  view("uploading");
+  $("#upload-text").textContent = `Uploading ${file.name}...`;
+  $("#upload-bar").style.width = "0%";
+  const fd = new FormData(); fd.append("file", file);
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/upload");
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) $("#upload-bar").style.width = `${(e.loaded / e.total) * 100}%`; };
+  xhr.upload.onload = () => { $("#upload-text").textContent = "Reading video..."; };
+  xhr.onload = async () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status !== 200) { view(state.video ? "editor" : "drop"); showError(data.detail || "Upload failed."); return; }
+    state.video = data;
+    $("#file-name").textContent = data.name;
+    $("#file-info").textContent = `${data.width}×${data.height} · ${fmtTime(data.duration)} · ${data.frames.toLocaleString()} frames · ${Math.round(data.fps)} fps`;
+    $("#upload-text").textContent = "Finding faces for the preview...";
+    state.frames = []; state.sel = 1;
+    await runPreview();
+    view("editor");
+    $("#process").disabled = false;
+    $("#process-hint").textContent = "Exports a new file. Your original is never changed.";
+  };
+  xhr.onerror = () => { view("drop"); showError("Upload failed - is the Blurry app still running?"); };
+  xhr.send(fd);
+}
+
+/* ---------------- preview ---------------- */
+function schedulePreview(delay) {
+  if (!state.video) return;
+  clearTimeout(state.previewTimer);
+  state.previewTimer = setTimeout(runPreview, delay);
+}
+
+async function runPreview() {
+  if (!state.video) return;
+  if (state.previewBusy) { state.previewAgain = true; return; }  // coalesce rapid changes
+  state.previewBusy = true;
+  show($("#preview-loading"));
+  try {
+    const r = await api("/api/preview", { video_id: state.video.video_id, settings: state.settings });
+    state.frames = r.frames;
+    if (state.sel >= r.frames.length) state.sel = r.frames.length - 1;
+    renderThumbs();
+    showFrame(state.sel);
+    const missing = r.frames.filter((f) => !f.face).length;
+    $("#preview-note").textContent = missing
+      ? `No face found in ${missing} of ${r.frames.length} sample frames. The full export checks every frame, so this may be fine.`
+      : "Drag the slider on the image to compare. The preview updates as you change settings.";
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    state.previewBusy = false;
+    show($("#preview-loading"), false);
+    if (state.previewAgain) { state.previewAgain = false; runPreview(); }
+  }
+}
+
+function renderThumbs() {
+  const names = ["Start", "Middle", "End"];
+  $("#thumbs").innerHTML = "";
+  state.frames.forEach((f, i) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "thumb" + (i === state.sel ? " active" : "");
+    b.setAttribute("role", "tab"); b.setAttribute("aria-selected", i === state.sel);
+    b.innerHTML = `<img alt=""><span>${names[i] || "Frame"} · ${fmtTime(f.time)}</span>${f.face ? "" : '<i class="nf" title="No face found"></i>'}`;
+    b.querySelector("img").src = f.after;
+    b.addEventListener("click", () => { state.sel = i; renderThumbs(); showFrame(i); });
+    $("#thumbs").appendChild(b);
+  });
+}
+
+function showFrame(i) {
+  const f = state.frames[i];
+  if (!f) return;
+  $("#img-before").src = f.before;
+  $("#img-after").src = f.after;
+  show($("#noface"), !f.face);
+  if (state.video) $("#compare").style.aspectRatio = `${state.video.width} / ${state.video.height}`;
+}
+
+$("#compare-range").addEventListener("input", (e) => $("#compare").style.setProperty("--pos", `${e.target.value}%`));
+
+/* ---------------- process ---------------- */
+const PHASES = [["Detecting", "detect"], ["Reusing", "detect"], ["Cleaning", "clean"], ["Rendering", "render"], ["Muxing", "mux"], ["Done", "done"]];
+
+function setPanelEnabled(on) {
+  $$("#panel input, #panel button").forEach((el) => { el.disabled = !on; });
+  $("#panel").classList.toggle("busy", !on);
+  $("#change-video").disabled = !on;
+}
+
+$("#process").addEventListener("click", async () => {
+  if (!state.video || state.processing) return;
+  state.processing = true;
+  setPanelEnabled(false);
+  view("processing");
+  $("#proc-name").textContent = state.video.name;
+  $$("#phases li").forEach((li) => li.className = "");
+  updateProgress(0, "Starting");
+  try {
+    const { job_id } = await api("/api/process", { video_id: state.video.video_id, settings: state.settings });
+    const t0 = Date.now();
+    while (true) {
+      await new Promise((r) => setTimeout(r, 500));
+      const j = await api("/api/job/" + job_id);
+      updateProgress(j.progress, j.message, (Date.now() - t0) / 1000);
+      if (j.done) {
+        if (j.error) throw new Error(j.error);
+        showResult(j, (Date.now() - t0) / 1000);
+        break;
+      }
+    }
+  } catch (err) {
+    view("editor");
+    showError(err.message);
+  } finally {
+    state.processing = false;
+    setPanelEnabled(true);
+  }
+});
+
+function updateProgress(p, msg, elapsed = 0) {
+  $("#proc-bar").style.width = `${p * 100}%`;
+  $("#proc-pct").textContent = `${Math.floor(p * 100)}%`;
+  $("#proc-eta").textContent = p > 0.03 && p < 1 ? `about ${fmtTime((elapsed / p) * (1 - p))} left` : "";
+  const phase = (PHASES.find(([k]) => (msg || "").startsWith(k)) || [])[1];
+  if (!phase) return;
+  const order = ["detect", "clean", "render", "mux", "done"];
+  const idx = order.indexOf(phase);
+  $$("#phases li").forEach((li) => {
+    const k = order.indexOf(li.dataset.phase);
+    li.className = k < idx ? "done" : k === idx ? "active" : "";
+  });
+}
+
+function showResult(j, seconds) {
+  const s = j.stats, url = "/outputs/" + encodeURIComponent(j.output);
+  view("result");
+  $("#result-video").src = url + "?t=" + Date.now();
+  $("#download").href = url + "?download=1";
+  $("#download").setAttribute("download", j.output);
+  $("#result-status").textContent = s.uncertain
+    ? `${s.uncertain.toLocaleString()} frame(s) where the face was hard to see got extra-wide coverage.`
+    : "Every face was tracked in every frame.";
+  const chips = [
+    ["Frames", s.frames.toLocaleString()],
+    ["Faces tracked", s.faces],
+    ["Extra-safe frames", s.uncertain.toLocaleString()],
+    ["Speed", `${Math.round(s.fps)} fps`],
+    ["Took", fmtTime(seconds)],
+  ];
+  $("#stats").innerHTML = chips.map(([k, v]) => `<div class="stat"><b>${v}</b>${k}</div>`).join("");
+  $("#saved-path").textContent = `Also saved in the outputs folder as ${j.output}`;
+}
+
+$("#back-to-edit").addEventListener("click", () => view("editor"));
+$("#error-close").addEventListener("click", () => show($("#error"), false));
+
+/* ---------------- init ---------------- */
+(async function init() {
+  try {
+    const c = await api("/api/config");
+    state.settings = { ...c.defaults, ...c.settings };
+    state.defaults = c.defaults;
+    if (state.settings.sticker && state.settings.sticker.endsWith("assets/sticker.png")) state.settings.sticker = null;
+  } catch (err) {
+    showError("Couldn't load settings: " + err.message);
+  }
+  applySettingsToUI();
+  view("drop");
+})();

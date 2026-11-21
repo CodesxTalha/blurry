@@ -1,119 +1,178 @@
-"""Local UI for Blurry. Run: python app.py  ->  http://127.0.0.1:7860
-Same pipeline as the CLI (anonymize.py); this file only wires up the controls."""
+"""Blurry local web app. Run: python app.py  ->  http://127.0.0.1:7860
+A small FastAPI backend around the same pipeline the CLI uses (anonymize.py); the UI lives in static/."""
+import base64
 import shutil
+import threading
 import time
+import uuid
 from pathlib import Path
 
 import cv2
-import gradio as gr
+import uvicorn
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 import anonymize as A
 
+UPLOADS = A.ROOT / "uploads"
 OUT_DIR = A.ROOT / "outputs"
-SETTING_KEYS = ["effect", "block_size", "blur_strength", "color", "sticker",
-                "margin", "feather", "pad_frames", "crf"]
+STATIC = A.ROOT / "static"
+for d in (UPLOADS, OUT_DIR):
+    d.mkdir(exist_ok=True)
+
+app = FastAPI(title="Blurry")
+videos = {}            # video id -> {"path", "name", ...info}
+jobs = {}              # job id -> {"progress", "message", "done", "error", "stats", "output"}
+cpu_lock = threading.Lock()      # one full-video job at a time on a laptop CPU
+preview_lock = threading.Lock()  # previews are quick and can run while a job renders
 
 
-def make_settings(effect, block, blur, color, sticker, margin, feather, pad, crf):
-    sticker_path = A.load_config().get("sticker") or str(A.DEFAULT_STICKER)
-    if sticker and Path(sticker).exists():  # keep an uploaded sticker around for next time
-        dst = A.ROOT / "assets" / ("user_" + Path(sticker).name)
-        dst.parent.mkdir(exist_ok=True)
-        if Path(sticker).resolve() != dst.resolve():
-            shutil.copy(sticker, dst)
-        sticker_path = str(dst)
-    s = dict(zip(SETTING_KEYS, [effect, block, blur, color, sticker_path, margin, feather,
-                                int(pad), int(crf)]))
-    A.save_config(s)  # remember last-used settings
-    return s
+class Settings(BaseModel):
+    effect: str = "pixelate"
+    block_size: float = 10
+    blur_strength: float = 6
+    color: str = "#000000"
+    sticker: str | None = None
+    margin: float = 25
+    feather: float = 6
+    pad_frames: int = 2
+    crf: int = 18
 
 
-def on_effect(effect):
-    return [gr.update(visible=effect == e) for e in ("pixelate", "blur", "solid", "sticker")]
+class Req(BaseModel):
+    video_id: str
+    settings: Settings
 
 
-def do_preview(video, *args):
-    if not video:
-        return None, "Upload a video first."
-    t = time.time()
-    imgs = A.preview(video, make_settings(*args))
-    missing = sum(1 for _, _, faces in A.preview_samples(video) if not faces)
-    note = f" - no face found in {missing} sample frame(s)" if missing else ""
-    return ([cv2.cvtColor(im, cv2.COLOR_BGR2RGB) for im in imgs],
-            f"Preview ready ({time.time() - t:.1f} s){note}")
+def jpeg_data_url(img, max_w=960):
+    if img.shape[1] > max_w:
+        img = cv2.resize(img, (max_w, int(img.shape[0] * max_w / img.shape[1])), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return "data:image/jpeg;base64," + base64.b64encode(buf).decode()
 
 
-def do_process(video, *args, progress=gr.Progress()):
-    if not video:
-        raise gr.Error("Upload a video first.")
-    s = make_settings(*args)
-    OUT_DIR.mkdir(exist_ok=True)
-    out = OUT_DIR / f"{Path(video).stem}_{s['effect']}_{time.strftime('%Y%m%d-%H%M%S')}.mp4"
+def get_video(vid):
+    if vid not in videos:
+        raise HTTPException(404, "Video not found - please upload it again.")
+    return videos[vid]
+
+
+def to_settings(s: Settings):
+    d = s.model_dump()
+    if not d["sticker"] or not Path(d["sticker"]).exists():
+        d["sticker"] = str(A.ensure_default_sticker())
+    A.save_config(d)  # remember last-used settings
+    return d
+
+
+@app.get("/api/config")
+def config():
+    return {"settings": A.load_config(), "defaults": A.DEFAULTS, "effects": A.EFFECTS}
+
+
+@app.post("/api/upload")
+def upload(file: UploadFile = File(...)):
+    ext = Path(file.filename or "video.mp4").suffix.lower()
+    if ext not in A.VIDEO_EXTS:
+        raise HTTPException(400, f"Unsupported file type {ext}. Use one of: {', '.join(sorted(A.VIDEO_EXTS))}")
+    vid = uuid.uuid4().hex[:12]
+    path = UPLOADS / f"{vid}{ext}"
+    with open(path, "wb") as f:
+        shutil.copyfileobj(file.file, f, 1024 * 1024)
     try:
-        stats = A.process_video(video, out, s, progress=lambda f, m: progress(f, desc=m),
-                                track_path=OUT_DIR / (Path(video).stem + ".track.json"))
+        fps, n, w, h = A.video_info(path)
+    except RuntimeError as e:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, str(e))
+    videos[vid] = {"path": str(path), "name": Path(file.filename).stem, "fps": fps, "frames": n,
+                   "width": w, "height": h, "duration": n / fps if fps else 0}
+    return {"video_id": vid, **videos[vid]}
+
+
+@app.post("/api/sticker")
+def sticker(file: UploadFile = File(...)):
+    dst = A.ROOT / "assets" / f"user_{uuid.uuid4().hex[:8]}.png"
+    dst.parent.mkdir(exist_ok=True)
+    with open(dst, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    if cv2.imread(str(dst), cv2.IMREAD_UNCHANGED) is None:
+        dst.unlink()
+        raise HTTPException(400, "That file isn't a readable PNG image.")
+    return {"path": str(dst)}
+
+
+@app.get("/api/sticker-image")
+def sticker_image(path: str = ""):
+    p = Path(path).resolve() if path else Path(A.ensure_default_sticker()).resolve()
+    if p.parent != (A.ROOT / "assets").resolve() or not p.exists():
+        p = Path(A.ensure_default_sticker()).resolve()
+    return FileResponse(p, media_type="image/png")
+
+
+@app.post("/api/preview")
+def preview(req: Req):
+    v = get_video(req.video_id)
+    s = to_settings(req.settings)
+    t = time.time()
+    with preview_lock:
+        samples = A.preview_samples(v["path"])
+        after = A.preview(v["path"], s)
+    return {"ms": int((time.time() - t) * 1000), "frames": [
+        {"index": idx, "time": idx / v["fps"], "face": bool(faces),
+         "before": jpeg_data_url(frame), "after": jpeg_data_url(img)}
+        for (idx, frame, faces), img in zip(samples, after)]}
+
+
+def run_job(jid, v, s):
+    job = jobs[jid]
+    stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in v["name"])[:60] or "video"
+    out = OUT_DIR / f"{stem}_{s['effect']}_{time.strftime('%Y%m%d-%H%M%S')}.mp4"
+
+    def progress(f, msg):
+        job.update(progress=round(f, 4), message=msg)
+
+    try:
+        with cpu_lock:
+            stats = A.process_video(v["path"], out, s, progress=progress, log=lambda m: None,
+                                    track_path=OUT_DIR / f"{Path(v['path']).stem}.track.json")
+        stats.pop("data", None)
+        job.update(done=True, progress=1.0, message="Done", stats=stats, output=out.name)
     except A.NoFaceError as e:
-        return None, None, str(e)
-    status = stats["status"] + (" (reused face track)" if stats["cached"] else "")
-    return str(out), str(out), status
+        job.update(done=True, error=str(e))
+    except Exception as e:  # surface anything unexpected in the UI
+        job.update(done=True, error=f"Processing failed: {e}")
 
 
-def do_reset():
-    d = A.DEFAULTS
-    return [d["effect"], d["block_size"], d["blur_strength"], d["color"], None, d["margin"],
-            d["feather"], d["pad_frames"], d["crf"]]
+@app.post("/api/process")
+def process(req: Req):
+    v = get_video(req.video_id)
+    s = to_settings(req.settings)
+    jid = uuid.uuid4().hex[:12]
+    jobs[jid] = {"progress": 0.0, "message": "Starting...", "done": False, "error": None,
+                 "stats": None, "output": None}
+    threading.Thread(target=run_job, args=(jid, v, s), daemon=True).start()
+    return {"job_id": jid}
 
 
-def build():
-    cfg = A.load_config()
-    A.ensure_default_sticker()
-    eff = cfg["effect"]
-    with gr.Blocks(title="Blurry - face anonymizer") as demo:
-        gr.Markdown("## Blurry - face anonymizer\nRuns locally on the CPU. Nothing is uploaded anywhere.")
-        with gr.Row():
-            with gr.Column(scale=1):
-                video = gr.Video(label="Your video", sources=["upload"])
-                effect = gr.Dropdown(A.EFFECTS, value=eff, label="Effect")
-                block = gr.Slider(2, 40, value=cfg["block_size"], step=1, visible=eff == "pixelate",
-                                  label="Pixel size (% of face width; bigger = chunkier; under ~10% faces may stay recognizable)")
-                blur = gr.Slider(1, 10, value=cfg["blur_strength"], step=0.5, visible=eff == "blur",
-                                 label="Blur strength")
-                color = gr.ColorPicker(value=cfg["color"], label="Fill color", visible=eff == "solid")
-                sticker = gr.File(label="Sticker PNG (optional; default is a plain circle)",
-                                  file_types=[".png"], type="filepath", visible=eff == "sticker")
-                feather = gr.Slider(0, 30, value=cfg["feather"], step=1,
-                                    label="Border blur (soft edge, % of face size; 0 = hard edge)")
-                margin = gr.Slider(0, 100, value=cfg["margin"], step=1,
-                                   label="Safety margin (% bigger than the face)")
-                with gr.Accordion("Advanced", open=False):
-                    pad = gr.Slider(0, 6, value=cfg["pad_frames"], step=1,
-                                    label="Motion padding (also cover the face position +-N frames)")
-                    crf = gr.Slider(14, 28, value=cfg["crf"], step=1,
-                                    label="Output quality (lower = better quality, bigger file)")
-                    reset = gr.Button("Reset settings to defaults", size="sm")
-                with gr.Row():
-                    preview_btn = gr.Button("Preview")
-                    process_btn = gr.Button("Process video", variant="primary")
-            with gr.Column(scale=1):
-                gallery = gr.Gallery(label="Preview: start / middle / end", columns=3, height="auto")
-                preview_status = gr.Markdown()
-                result = gr.Video(label="Result")
-                download = gr.File(label="Download")
-                status = gr.Textbox(label="Status", interactive=False)
+@app.get("/api/job/{jid}")
+def job(jid: str):
+    if jid not in jobs:
+        raise HTTPException(404, "Unknown job")
+    return jobs[jid]
 
-        settings = [effect, block, blur, color, sticker, margin, feather, pad, crf]
-        effect.change(on_effect, effect, [block, blur, color, sticker])
-        preview_btn.click(do_preview, [video] + settings, [gallery, preview_status])
-        # Live preview: re-render the sample frames whenever a setting changes (fast, cached).
-        video.change(do_preview, [video] + settings, [gallery, preview_status])
-        for c in (effect, color, sticker):
-            c.change(do_preview, [video] + settings, [gallery, preview_status])
-        for c in (block, blur, feather, margin):
-            c.release(do_preview, [video] + settings, [gallery, preview_status])
-        process_btn.click(do_process, [video] + settings, [result, download, status])
-        reset.click(do_reset, None, settings)
-    return demo
 
+@app.get("/outputs/{name}")
+def output(name: str, download: int = 0):
+    path = (OUT_DIR / name).resolve()
+    if path.parent != OUT_DIR.resolve() or not path.exists():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="video/mp4", filename=name if download else None)
+
+
+app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
 
 if __name__ == "__main__":
-    build().launch(server_name="127.0.0.1", server_port=7860, share=False)
+    print("Blurry is running at http://127.0.0.1:7860  (Ctrl+C to stop)")
+    uvicorn.run(app, host="127.0.0.1", port=7860, log_level="warning")

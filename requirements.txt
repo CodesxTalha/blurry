@@ -11,4 +11,6 @@ matplotlib
 numpy<2
 opencv-contrib-python   # mediapipe's OpenCV build; superset of opencv-python (includes YuNet)
 imageio-ffmpeg
-gradio
+fastapi            # local web UI (app.py)
+uvicorn
+python-multipart

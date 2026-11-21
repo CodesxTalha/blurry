@@ -5,3 +5,4 @@ models/
 *.track.json
 config.json
 outputs/
+uploads/
