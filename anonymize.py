@@ -49,7 +49,7 @@ LEFT_EYE, RIGHT_EYE = 33, 263
 DEFAULTS = {"effect": "pixelate", "margin": 10, "block_size": 10, "blur_strength": 6,
             "color": "#000000", "sticker": str(DEFAULT_STICKER),
             "feather": 6,      # border blur: soft edge width, % of face size (0 = hard edge)
-            "pad_frames": 2,   # motion padding: union each mask with +-N neighbouring frames
+            "pad_frames": 0,   # motion padding: also cover the face's position +-N frames (0 = exact)
             "crf": 18}         # output quality (x264 CRF: lower = better/larger)
 
 
@@ -347,7 +347,7 @@ def filtfilt_ema(x, alpha):
     return ema(ema(x)[::-1])[::-1]
 
 
-def clean(data, max_gap_s=1.0):
+def clean(data, max_gap_s=0.25):
     """Returns a list of (params[n,5], uncertainty[n], active[n]) per face track.
     A face is covered where it was detected, across short gaps (<= max_gap_s, interpolated) and
     for max_gap_s before its first / after its last detection. Longer gaps mean the face really
@@ -376,19 +376,20 @@ def margin_for(base, unc):
     """Safety margin (fraction). Uncertain frames get more, growing with gap length."""
     if unc <= 0:
         return base
-    return base + min(0.25, 0.05 + 0.01 * unc)
+    return base + min(0.15, 0.03 + 0.01 * unc)
 
 
-def frame_ellipses(tracks, i, base_margin, n, pad=2):
-    """Ellipses (cx, cy, a, b, theta_deg) covering frame i: union over frames i-pad..i+pad."""
+def frame_ellipses(tracks, i, base_margin, n, pad=0):
+    """Ellipses (cx, cy, a, b, theta_deg) covering frame i: the face as detected in frame i
+    (interpolated across short misses), optionally unioned with frames i-pad..i+pad."""
     ells = []
     for S, unc, active in tracks:
         for j in range(max(0, i - pad), min(n, i + pad + 1)):
             if not active[j]:
                 continue
             m = 1 + margin_for(base_margin, unc[j])
-            for cx, cy, a, b, th in (S[j, :5], S[j, 5:]):  # smoothed + raw
-                ells.append((cx, cy, a * m, b * m, math.degrees(th)))
+            cx, cy, a, b, th = S[j, 5:]  # the face exactly as detected in that frame
+            ells.append((cx, cy, a * m, b * m, math.degrees(th)))
     return ells
 
 
@@ -601,7 +602,7 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
         ok, frame = cap.read()
         if not ok:
             break
-        ells = frame_ellipses(tracks, i, base, n, int(settings.get("pad_frames", 2)))
+        ells = frame_ellipses(tracks, i, base, n, int(settings.get("pad_frames", 0)))
         cur = cur_frame_ellipses(tracks, i, base)
         raw = [2 * max(S[i, 2], S[i, 3]) for S, _, active in tracks if active[i]]
         frame = renderer.apply(frame, ells, cur, max(raw) if raw else None)

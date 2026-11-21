@@ -3,9 +3,9 @@ const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
 const PRESETS = {
-  balanced: { block_size: 10, blur_strength: 6, margin: 10, feather: 6, pad_frames: 2 },
-  strong:   { block_size: 15, blur_strength: 8, margin: 25, feather: 8, pad_frames: 3 },
-  max:      { block_size: 22, blur_strength: 10, margin: 45, feather: 10, pad_frames: 5 },
+  balanced: { block_size: 10, blur_strength: 6, margin: 10, feather: 6, pad_frames: 0 },
+  strong:   { block_size: 15, blur_strength: 8, margin: 25, feather: 8, pad_frames: 1 },
+  max:      { block_size: 22, blur_strength: 10, margin: 45, feather: 10, pad_frames: 2 },
 };
 const SLIDERS = ["block_size", "blur_strength", "margin", "feather", "pad_frames", "crf"];
 
