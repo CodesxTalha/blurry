@@ -46,7 +46,10 @@ FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365
 LEFT_EYE, RIGHT_EYE = 33, 263
 
 DEFAULTS = {"effect": "pixelate", "margin": 25, "block_size": 10, "blur_strength": 6,
-            "color": "#000000", "sticker": str(DEFAULT_STICKER)}
+            "color": "#000000", "sticker": str(DEFAULT_STICKER),
+            "feather": 6,      # border blur: soft edge width, % of face size (0 = hard edge)
+            "pad_frames": 2,   # motion padding: union each mask with +-N neighbouring frames
+            "crf": 18}         # output quality (x264 CRF: lower = better/larger)
 
 
 class NoFaceError(RuntimeError):
@@ -359,11 +362,11 @@ def margin_for(base, unc):
     return base + min(0.75, 0.15 + 0.03 * unc)
 
 
-def frame_ellipses(tracks, i, base_margin, n):
-    """Ellipses (cx, cy, a, b, theta_deg) covering frame i: union over frames i-2..i+2."""
+def frame_ellipses(tracks, i, base_margin, n, pad=2):
+    """Ellipses (cx, cy, a, b, theta_deg) covering frame i: union over frames i-pad..i+pad."""
     ells = []
     for S, unc, active in tracks:
-        for j in range(max(0, i - 2), min(n, i + 3)):
+        for j in range(max(0, i - pad), min(n, i + pad + 1)):
             if not active[j]:
                 continue
             cx, cy, a, b, th = S[j]
@@ -429,7 +432,7 @@ class Renderer:
         if not ells:
             return frame
         face = max(max(e[2], e[3]) for e in ells) * 2  # largest face diameter (px)
-        feather = int(max(3, face * 0.06))
+        feather = int(max(1, face * float(self.s.get("feather", 6)) / 100))
         mask, box = build_mask(frame.shape, ells, feather)
         if box is None:
             return frame
@@ -536,7 +539,8 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
     writer = imageio_ffmpeg.write_frames(str(tmp), (w, h), fps=fps, codec="libx264",
                                          pix_fmt_in="bgr24", pix_fmt_out="yuv420p", quality=None,
                                          macro_block_size=1, ffmpeg_log_level="error",
-                                         output_params=["-crf", "18", "-preset", "veryfast"])
+                                         output_params=["-crf", str(int(settings.get("crf", 18))),
+                                                        "-preset", "veryfast"])
     writer.send(None)
     cap = cv2.VideoCapture(str(src))
     i = 0
@@ -544,7 +548,7 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
         ok, frame = cap.read()
         if not ok:
             break
-        ells = frame_ellipses(tracks, i, base, n)
+        ells = frame_ellipses(tracks, i, base, n, int(settings.get("pad_frames", 2)))
         frame = renderer.apply(frame, ells, cur_frame_ellipses(tracks, i, base))
         writer.send(np.ascontiguousarray(frame))
         i += 1
@@ -574,26 +578,42 @@ def grab_frame(src, idx):
     return frame if ok else None
 
 
+_PREVIEW_DET = None
+_PREVIEW_CACHE = {}  # (path, size, mtime) -> [(frame_idx, frame, faces)]
+
+
+def preview_samples(src):
+    """Start / middle / end frames and their detections (IMAGE mode), cached per video."""
+    global _PREVIEW_DET
+    key = (str(src),) + tuple(file_signature(src).values())
+    if key not in _PREVIEW_CACHE:
+        if _PREVIEW_DET is None:
+            _PREVIEW_DET = Detector(video_mode=False)  # kept loaded: repeat previews are fast
+        _, n, _, _ = video_info(src)
+        samples = []
+        for idx in sorted({0, max(0, n // 2), max(0, n - 2)}):
+            frame = grab_frame(src, idx)
+            if frame is not None:
+                samples.append((idx, frame, _PREVIEW_DET(frame)))
+        _PREVIEW_CACHE.clear()
+        _PREVIEW_CACHE[key] = samples
+    return _PREVIEW_CACHE[key]
+
+
 def preview(src, settings):
-    """Render the effect on start / middle / end frames (detection in IMAGE mode). Returns BGR images."""
-    _, n, _, _ = video_info(src)
-    det = Detector(video_mode=False)
+    """Render the effect on start / middle / end frames. Returns BGR images."""
     renderer = Renderer(settings)
     base = settings.get("margin", 25) / 100
     images = []
-    for idx in [0, max(0, n // 2), max(0, n - 2)]:
-        frame = grab_frame(src, idx)
-        if frame is None:
-            continue
+    for idx, frame, faces in preview_samples(src):
         ells = []
-        for f in det(frame):
+        for f in faces:
             cx, cy, a, b, th = face_to_ellipse(f)
             ells.append((cx, cy, a * (1 + base), b * (1 + base), math.degrees(th)))
         img = renderer.apply(frame, ells, ells)
         label = f"frame {idx}" + ("" if ells else " - NO FACE FOUND HERE")
         cv2.putText(img, label, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
         images.append(img)
-    det.close()
     return images
 
 
@@ -611,9 +631,15 @@ def main(argv=None):
     ap.add_argument("--blur-strength", type=float, default=cfg["blur_strength"], help="1-10")
     ap.add_argument("--color", default=cfg["color"], help="solid fill color, e.g. #000000")
     ap.add_argument("--sticker", default=cfg["sticker"], help="PNG with transparency")
+    ap.add_argument("--feather", type=float, default=cfg["feather"],
+                    help="border blur: soft edge width, %% of face size (0 = hard edge)")
+    ap.add_argument("--pad-frames", type=int, default=cfg["pad_frames"],
+                    help="motion padding: also cover the face position +-N frames")
+    ap.add_argument("--crf", type=int, default=cfg["crf"], help="output quality, 14-28 (lower=better)")
     a = ap.parse_args(argv)
     settings = {"effect": a.effect, "margin": a.margin, "block_size": a.block_size,
-                "blur_strength": a.blur_strength, "color": a.color, "sticker": a.sticker}
+                "blur_strength": a.blur_strength, "color": a.color, "sticker": a.sticker,
+                "feather": a.feather, "pad_frames": a.pad_frames, "crf": a.crf}
 
     if a.batch:
         folder = Path(a.batch)

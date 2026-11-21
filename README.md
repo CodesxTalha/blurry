@@ -12,12 +12,13 @@ python anonymize.py input.mp4 --effect pixelate --out output.mp4
 python anonymize.py input.mp4 --effect solid --color "#ff0000"
 python anonymize.py input.mp4 --effect sticker --sticker my.png
 python anonymize.py --batch videos/          # -> videos/done/*.mp4
+python anonymize.py in.mp4 --block-size 20 --feather 10 --margin 35   # chunkier, softer, wider
 
 # UI (http://127.0.0.1:7860)
 python app.py
 ```
 
-Effects: `pixelate`, `blur`, `solid`, `sticker`. Every effect uses a feathered oval mask. Default settings come from `config.json`, which the UI updates each time you use it.
+Effects: `pixelate`, `blur`, `solid`, `sticker`. Every effect uses a feathered oval mask. Settings: pixel size, blur strength, fill color, sticker PNG, border blur (edge softness), safety margin, motion padding and output quality. Default settings come from `config.json`, which the UI updates each time you use it. The UI preview refreshes live as you change settings.
 
 How it works (4 passes): it detects faces on a 640 px copy of every frame. Then it cleans the track: drops outliers, interpolates gaps and smooths forward and backward. Next it builds an oval mask with a safety margin. Frames with uncertain detections get a wider margin, and each mask is combined with the masks of the 2 frames before and after. Finally it renders the effect and adds the original audio back.
 The raw detections are saved as `<output>.track.json`. If no face is found anywhere in a video, the tool exports nothing and prints a warning.
