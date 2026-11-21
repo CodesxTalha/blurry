@@ -3,6 +3,8 @@
 A face anonymizer for videos that runs locally on the CPU. It uses MediaPipe Face Landmarker, with Face Detector as a fallback, and needs no GPU or cloud service.
 
 ```bash
+# Python 3.10-3.12
+pip install --no-deps mediapipe==0.10.21   # skips jax/jaxlib (not needed)
 pip install -r requirements.txt
 
 # CLI

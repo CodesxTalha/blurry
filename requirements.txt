@@ -1,5 +1,14 @@
-mediapipe
-opencv-contrib-python  # required by mediapipe; superset of opencv-python (includes YuNet)
-numpy
+# Install mediapipe first WITHOUT its deps (skips jax/jaxlib, which face detection doesn't need):
+#   pip install --no-deps mediapipe==0.10.21
+#   pip install -r requirements.txt
+# Python 3.10-3.12. (mediapipe 1.2.x is SIGKILLed on linux-hardened kernels, so 0.10.21 is pinned.)
+absl-py
+attrs
+flatbuffers
+protobuf>=4.25.3,<5
+sounddevice
+matplotlib
+numpy<2
+opencv-contrib-python   # mediapipe's OpenCV build; superset of opencv-python (includes YuNet)
 imageio-ffmpeg
 gradio
