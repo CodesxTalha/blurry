@@ -332,20 +332,6 @@ def _face_points(face):
     top = v < vmin + 0.45 * hgt
     U = [u, u[top]]
     V = [v, v[top] - 0.2 * hgt]
-    if len(p) >= 37:  # landmark faces: add the ears (the mesh has no ear points)
-        iL, iR, iN = FACE_OVAL.index(234), FACE_OVAL.index(454), len(FACE_OVAL) + FACE_EXTRA.index(1)
-        uL, uR, un = u[iL], u[iR], u[iN]
-        half = max(1e-6, abs(uR - uL) / 2)
-        sgn = 1.0 if uR > uL else -1.0                  # direction from L to R along u
-        yaw = (un - (uL + uR) / 2) / half * sgn         # >0: nose towards the R side
-        for edge, vy, out_dir, w in ((uL, v[iL], -sgn, 0.5 + yaw), (uR, v[iR], sgn, 0.5 - yaw)):
-            w = min(1.0, max(0.0, w))                   # ear facing the camera: full width
-            if w <= 0:
-                continue
-            ext = 0.6 * half * w
-            for dv, k in ((-0.16, 0.8), (-0.05, 1.0), (0.08, 1.0), (0.2, 0.75)):
-                U.append(np.array([edge + out_dir * ext * k]))
-                V.append(np.array([vy + dv * hgt]))
     U, V = np.concatenate(U), np.concatenate(V)
     return np.stack([U * c - V * s, U * s + V * c], 1)
 
@@ -372,7 +358,41 @@ def face_shape(face, ell):
     ok = (np.abs(det) > 1e-12) & (t > 0) & (sv >= -1e-9) & (sv <= 1 + 1e-9)
     rho = np.where(ok, t, np.inf).min(1)
     rho[~np.isfinite(rho)] = 1.0
-    return np.clip(rho, 0.05, 1.0)
+    rho = np.clip(rho, 0.05, 1.0)
+    return _add_ears(face, ell, rho)
+
+
+def _add_ears(face, ell, rho):
+    """The face mesh has no ears. When the head is turned, the ear on the camera side is visible
+    next to the cheek: add it as a smooth rounded bulge on that side of the contour. Frontal faces
+    (ears hidden by hair or small) keep the exact face contour."""
+    p = np.array(face["pts"], float)
+    if len(p) < len(FACE_OVAL) + len(FACE_EXTRA):
+        return rho
+    cx, cy, a, b, th = ell
+    c, s = math.cos(th), math.sin(th)
+
+    def norm(x, y):  # pixel -> oval-normalised coordinates
+        dx, dy = x - cx, y - cy
+        return (dx * c + dy * s) / a, (-dx * s + dy * c) / b
+
+    iL, iR, iN = FACE_OVAL.index(234), FACE_OVAL.index(454), len(FACE_OVAL) + FACE_EXTRA.index(1)
+    L, R, N = (np.array(norm(*p[i])) for i in (iL, iR, iN))
+    half = max(1e-6, abs(R[0] - L[0]) / 2)
+    yaw = (N[0] - (L[0] + R[0]) / 2) / half * (1 if R[0] > L[0] else -1)   # >0: nose towards R
+    out = rho.copy()
+    for edge, w in ((L, yaw), (R, -yaw)):     # the ear opposite the nose direction is visible
+        vis = min(1.0, max(0.0, (w - 0.15) / 0.35))
+        if vis <= 0:
+            continue
+        direction = edge / max(np.hypot(*edge), 1e-6)
+        tip = edge + direction * 0.55 * half * vis          # outer edge of the ear
+        phi_e = math.atan2(tip[1], tip[0])
+        r_tip = float(np.hypot(*tip))
+        dphi = (PHI - phi_e + np.pi) % (2 * np.pi) - np.pi
+        bump = r_tip * np.exp(-(dphi / 0.5) ** 2)           # smooth, rounded, about ear-height wide
+        out = np.maximum(out, bump)
+    return np.clip(out, 0.05, 1.8)
 
 
 def face_polygon(ell, rho, scale=1.0, up=4):
