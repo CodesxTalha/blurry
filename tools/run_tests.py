@@ -29,7 +29,8 @@ def yunet(w, h):
 
 def faces(det, frame):
     _, f = det.detect(frame)
-    return [] if f is None else [tuple(int(v) for v in r[:4]) + (float(r[14]),) for r in f]
+    return [] if f is None else [tuple(int(v) for v in r[:4]) + (float(r[14]), r[4:14].reshape(5, 2))
+                                 for r in f]
 
 
 def leak_check(path):
@@ -41,20 +42,22 @@ def leak_check(path):
         ok, fr = cap.read()
         if not ok:
             break
-        for x, y, bw, bh, s in faces(det, fr):
+        for x, y, bw, bh, s, _ in faces(det, fr):
             leaks.append({"frame": i, "box": [x, y, bw, bh], "score": round(s, 3)})
         i += 1
     return leaks, i
 
 
 def coverage_check(src, data, margin):
-    """% of original frames (with a YuNet face) whose face box lies fully inside the mask."""
+    """Per original frame with a YuNet face:
+    strict = every pixel of every YuNet box is covered (mask >= 0.5);
+    face   = all 5 YuNet landmarks (eyes, nose, mouth corners) of every face are covered."""
     tracks = A.clean(data)
     n = len(data["frames"])
     _, _, w, h = A.video_info(src)
     det = yunet(w, h)
     cap = cv2.VideoCapture(str(src))
-    with_face = covered = 0
+    with_face = covered = feat = 0
     misses = []
     for i in range(n):
         ok, fr = cap.read()
@@ -67,15 +70,20 @@ def coverage_check(src, data, margin):
         ells = A.frame_ellipses(tracks, i, margin / 100, n)
         face = max(max(e[2], e[3]) for e in ells) * 2 if ells else 0
         mask, _ = A.build_mask(fr.shape, ells, int(max(3, face * 0.06)))
-        ok_all = True
-        for x, y, bw, bh, _ in boxes:
+        ok_all = ok_feat = True
+        for x, y, bw, bh, _, lm in boxes:
+            for px, py in lm:
+                px, py = int(min(max(px, 0), w - 1)), int(min(max(py, 0), h - 1))
+                ok_feat &= bool(mask[py, px] >= 0.5)
             x0, y0 = max(0, x), max(0, y)
             x1, y1 = min(w, x + bw), min(h, y + bh)
             if (mask[y0:y1, x0:x1] >= 0.5).mean() < 1.0:   # every box pixel must be covered
                 ok_all = False
                 misses.append(i)
         covered += ok_all
-    return (100.0 * covered / with_face if with_face else 100.0), with_face, misses
+        feat += ok_feat
+    pct = (lambda k: 100.0 * k / with_face if with_face else 100.0)
+    return pct(covered), pct(feat), with_face, misses
 
 
 def contact_sheet(paths_by_clip, effect, n_per_clip=3):
@@ -116,9 +124,10 @@ def main():
             s = dict(cfg, effect=eff)
             stats = A.process_video(clip, out, s, log=lambda m: None)
             leaks, nout = leak_check(out)
-            cov, nface, misses = coverage_check(clip, stats["data"], s["margin"])
+            cov, fcov, nface, misses = coverage_check(clip, stats["data"], s["margin"])
             row = {"clip": clip.stem, "effect": eff, "frames": stats["frames"], "out_frames": nout,
                    "uncertain": stats["uncertain"], "leaks": len(leaks), "coverage": round(cov, 2),
+                   "face_coverage": round(fcov, 2),
                    "yunet_frames": nface, "fps": round(stats["fps"], 1),
                    "leak_frames": sorted({l["frame"] for l in leaks})[:20], "miss_frames": misses[:20]}
             print(json.dumps(row), flush=True)
@@ -126,11 +135,11 @@ def main():
             by_effect[eff].append((clip.stem, out))
     sheets = [str(contact_sheet(v, e)) for e, v in by_effect.items()]
     (OUT / "results.json").write_text(json.dumps({"rows": rows, "sheets": sheets}, indent=1))
-    print("\n| clip | effect | frames | uncertain | leaks | coverage % | fps |")
-    print("|---|---|---|---|---|---|---|")
+    print("\n| clip | effect | frames | uncertain | leaks | face coverage % | strict box coverage % | fps |")
+    print("|---|---|---|---|---|---|---|---|")
     for r in rows:
         print(f"| {r['clip']} | {r['effect']} | {r['frames']} | {r['uncertain']} | {r['leaks']} "
-              f"| {r['coverage']} | {r['fps']} |")
+              f"| {r['face_coverage']} | {r['coverage']} | {r['fps']} |")
     print("\nContact sheets:", *sheets, sep="\n  ")
 
 

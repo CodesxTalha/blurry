@@ -189,11 +189,13 @@ def face_to_ellipse(face):
     c, s = math.cos(theta), math.sin(theta)
     u = p[:, 0] * c + p[:, 1] * s           # rotated coordinates
     v = -p[:, 0] * s + p[:, 1] * c
-    cu, cv_ = (u.min() + u.max()) / 2, (v.min() + v.max()) / 2
-    a, b = (u.max() - u.min()) / 2, (v.max() - v.min()) / 2
+    vmin, vmax = v.min(), v.max()
+    if face.get("src") == "landmarker":
+        vmin -= 0.2 * (vmax - vmin)  # outline stops at upper forehead; extend to the hairline
+    cu, cv_ = (u.min() + u.max()) / 2, (vmin + vmax) / 2
+    a, b = (u.max() - u.min()) / 2, (vmax - vmin) / 2
     cx, cy = cu * c - cv_ * s, cu * s + cv_ * c
-    # The ellipse must contain the outline's bounding box corners -> scale by sqrt(2) would be
-    # too big; outline points lie on a near-ellipse so a small factor suffices.
+    # Outline points lie on a near-ellipse, so a small factor makes the oval contain them all.
     return [cx, cy, a * 1.05, b * 1.05, theta]
 
 
@@ -247,12 +249,21 @@ def load_or_detect(path, track_path, progress=None):
 
 
 # ---------------------------------------------------------------- pass 2: clean
+def dedupe(ells):
+    """Merge overlapping detections of the same face (e.g. landmarker + detector): keep the bigger."""
+    out = []
+    for e in sorted(ells, key=lambda e: -e[2] * e[3]):
+        if all(math.hypot(e[0] - o[0], e[1] - o[1]) > 0.8 * max(o[2], o[3]) for o in out):
+            out.append(e)
+    return out
+
+
 def build_tracks(frames):
     """Greedy nearest-center association of per-frame faces into tracks of ellipses."""
     tracks = []  # each: dict(frame_idx -> ellipse)
     last = []    # (track_id, ellipse, frame_idx)
     for i, faces in enumerate(frames):
-        ells = [face_to_ellipse(f) for f in faces]
+        ells = dedupe([face_to_ellipse(f) for f in faces])
         used = set()
         for e in sorted(ells, key=lambda e: -e[2] * e[3]):
             best, bd = None, None
