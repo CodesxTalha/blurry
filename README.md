@@ -20,7 +20,7 @@ python app.py
 
 Effects: `pixelate`, `blur`, `solid`, `sticker`. Every effect uses a feathered oval mask. Settings: pixel size, blur strength, fill color, sticker PNG, border blur (edge softness), safety margin, motion padding and output quality. Default settings come from `config.json`, which the UI updates each time you use it. The web app (`app.py` + `static/`) calls the same pipeline as the CLI: drop a video, pick an effect and privacy level, compare original vs. anonymized with a slider, then export. Everything stays on this computer.
 
-How it works (4 passes): it detects faces on a 640 px copy of every frame. Then it cleans the track: drops outliers, interpolates gaps and smooths forward and backward. Next it builds an oval mask with a safety margin. Frames with uncertain detections get a wider margin, and each mask is combined with the masks of the 2 frames before and after. Finally it renders the effect and adds the original audio back.
+How it works (4 passes): it detects faces on a 640 px copy of every frame. Then it cleans the track: drops outliers, interpolates gaps and smooths forward and backward. Next it builds an oval mask with a safety margin (0 = exact face outline). Frames with uncertain detections get a wider margin, and each mask is combined with the masks of the 2 frames before and after. Finally it renders the effect and adds the original audio back.
 The raw detections are saved as `<output>.track.json`. If no face is found anywhere in a video, the tool exports nothing and prints a warning.
 
 Tests: `python tools/make_variants.py test/input.mp4` then

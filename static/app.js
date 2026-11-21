@@ -3,9 +3,9 @@ const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
 const PRESETS = {
-  balanced: { block_size: 10, blur_strength: 6, margin: 25, feather: 6, pad_frames: 2 },
-  strong:   { block_size: 15, blur_strength: 8, margin: 35, feather: 8, pad_frames: 3 },
-  max:      { block_size: 22, blur_strength: 10, margin: 50, feather: 10, pad_frames: 5 },
+  balanced: { block_size: 10, blur_strength: 6, margin: 10, feather: 6, pad_frames: 2 },
+  strong:   { block_size: 15, blur_strength: 8, margin: 25, feather: 8, pad_frames: 3 },
+  max:      { block_size: 22, blur_strength: 10, margin: 45, feather: 10, pad_frames: 5 },
 };
 const SLIDERS = ["block_size", "blur_strength", "margin", "feather", "pad_frames", "crf"];
 
@@ -45,7 +45,7 @@ function view(name) {
 const LABELS = {
   block_size: (v) => `${v}%`,
   blur_strength: (v) => `${v}`,
-  margin: (v) => `+${v}%`,
+  margin: (v) => (+v ? `+${v}%` : "Exact face"),
   feather: (v) => (+v ? `${v}%` : "Off"),
   pad_frames: (v) => (+v ? `±${v} frames` : "Off"),
   crf: (v) => (v <= 16 ? "Best" : v <= 20 ? "High" : v <= 24 ? "Medium" : "Small"),

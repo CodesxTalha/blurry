@@ -32,20 +32,21 @@ DEFAULT_STICKER = ROOT / "assets" / "sticker.png"
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
 EFFECTS = ["pixelate", "blur", "solid", "sticker"]
 DETECT_WIDTH = 640
-TRACK_VERSION = 1
+YUNET_UNCONFIRMED = 0.8  # min YuNet score for a face the landmarker could not confirm
+TRACK_VERSION = 2
 
 MODEL_URLS = {
     "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
                             "face_landmarker/float16/1/face_landmarker.task",
-    "blaze_face_short_range.tflite": "https://storage.googleapis.com/mediapipe-models/face_detector/"
-                                     "blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
+    "face_detection_yunet_2023mar.onnx": "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/"
+                                         "models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
 }
 # MediaPipe face-mesh outline ("face oval") landmark indices.
 FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400,
              377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109]
 LEFT_EYE, RIGHT_EYE = 33, 263
 
-DEFAULTS = {"effect": "pixelate", "margin": 25, "block_size": 10, "blur_strength": 6,
+DEFAULTS = {"effect": "pixelate", "margin": 10, "block_size": 10, "blur_strength": 6,
             "color": "#000000", "sticker": str(DEFAULT_STICKER),
             "feather": 6,      # border blur: soft edge width, % of face size (0 = hard edge)
             "pad_frames": 2,   # motion padding: union each mask with +-N neighbouring frames
@@ -101,82 +102,89 @@ def hex_to_bgr(color):
 
 # ---------------------------------------------------------------- pass 1: detect
 class Detector:
-    """Landmarker (VIDEO or IMAGE mode) + Face Detector fallback (IMAGE mode)."""
+    """Find faces with OpenCV YuNet (good with small faces at any resolution), then run the
+    MediaPipe Face Landmarker on a zoomed crop around each face to get its exact outline.
+    If the landmarker can't read a face (e.g. profile), the YuNet box is used instead."""
 
-    def __init__(self, video_mode=True):
+    CROP = 256  # landmarker input size for the zoomed face crop
+
+    def __init__(self, video_mode=False):  # video_mode kept for API compatibility
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
         self.mp = mp
-        mode = vision.RunningMode.VIDEO if video_mode else vision.RunningMode.IMAGE
-        self.video_mode = video_mode
         self.landmarker = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=model_path("face_landmarker.task")),
-            running_mode=mode, num_faces=4, min_face_detection_confidence=0.4,
-            min_face_presence_confidence=0.4, min_tracking_confidence=0.4))
-        self.detector = vision.FaceDetector.create_from_options(vision.FaceDetectorOptions(
-            base_options=BaseOptions(model_asset_path=model_path("blaze_face_short_range.tflite")),
-            running_mode=vision.RunningMode.IMAGE, min_detection_confidence=0.35))
+            running_mode=vision.RunningMode.IMAGE, num_faces=2, min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5))
+        self.yunet = cv2.FaceDetectorYN.create(model_path("face_detection_yunet_2023mar.onnx"), "",
+                                               (320, 320), 0.6, 0.3, 50)
 
     def close(self):
         self.landmarker.close()
-        self.detector.close()
+
+    def _yunet(self, img):
+        h, w = img.shape[:2]
+        self.yunet.setInputSize((w, h))
+        _, faces = self.yunet.detect(img)
+        return [] if faces is None else faces
 
     def __call__(self, frame_bgr, ts_ms=0):
-        """Return list of faces: {"pts": [[x,y],...] outline in full-res px, "eyes", "conf", "src"}."""
+        """Return list of faces: {"pts": outline [[x,y],...] in full-res px, "eyes", "conf", "src"}."""
         h, w = frame_bgr.shape[:2]
-        scale = min(1.0, DETECT_WIDTH / w)
+        scale = min(1.0, DETECT_WIDTH / max(w, h) * 1.5)  # long side <= 960 px: small faces survive
         small = cv2.resize(frame_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) \
             if scale < 1 else frame_bgr
-        sh, sw = small.shape[:2]
-        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-        img = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb)
-        res = (self.landmarker.detect_for_video(img, ts_ms) if self.video_mode
-               else self.landmarker.detect(img))
+        boxes = self._yunet(small)
+        if len(boxes) == 0:  # dim room: retry on a brightened copy
+            boxes = self._yunet(brighten(small))
         faces = []
-        for lms in res.face_landmarks:
-            pts = [[lms[i].x * sw / scale, lms[i].y * sh / scale] for i in FACE_OVAL]
-            eyes = [[lms[i].x * sw / scale, lms[i].y * sh / scale] for i in (LEFT_EYE, RIGHT_EYE)]
-            faces.append({"pts": pts, "eyes": eyes, "conf": 1.0, "src": "landmarker"})
-        # Fallback: Face Detector for any face the landmarker missed. If still nothing,
-        # retry on a brightened copy (dim rooms). Extra detections only ever add coverage.
-        for attempt in (rgb, None):
-            if attempt is None:
-                if faces:
-                    break
-                attempt = brighten(rgb)
-            det = self.detector.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB,
-                                                     data=np.ascontiguousarray(attempt)))
-            for d in det.detections:
-                b = d.bounding_box
-                x0, y0 = b.origin_x / scale, b.origin_y / scale
-                x1, y1 = x0 + b.width / scale, y0 + b.height / scale
-                if any(_inside(f["pts"], (x0 + x1) / 2, (y0 + y1) / 2) for f in faces):
-                    continue
-                # BlazeFace box is roughly brows-to-chin; extend up for forehead.
-                y0 -= 0.25 * (y1 - y0)
-                pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-                kp = d.keypoints  # 0 = right eye, 1 = left eye (normalized)
-                eyes = [[kp[1].x * sw / scale, kp[1].y * sh / scale],
-                        [kp[0].x * sw / scale, kp[0].y * sh / scale]] if len(kp) >= 2 else None
-                faces.append({"pts": pts, "eyes": eyes, "conf": float(d.categories[0].score),
-                              "src": "detector"})
-            if faces:
-                break
+        for r in boxes:
+            x, y, bw, bh = (float(v) / scale for v in r[:4])
+            lm = r[4:14].reshape(5, 2) / scale
+            face = self._refine(frame_bgr, x, y, bw, bh)
+            if face is None and r[14] < YUNET_UNCONFIRMED:
+                continue  # weak box the landmarker can't confirm: likely text/pattern, skip
+            if face is None:  # landmarker couldn't read it (e.g. profile): use the box + forehead
+                y0 = y - 0.15 * bh
+                face = {"pts": [[x, y0], [x + bw, y0], [x + bw, y + bh], [x, y + bh]],
+                        "eyes": [lm[0].tolist(), lm[1].tolist()], "src": "yunet"}
+            face["conf"] = float(r[14])
+            faces.append(face)
         for f in faces:
             f["pts"] = [[round(x, 1), round(y, 1)] for x, y in f["pts"]]
-            if f["eyes"]:
-                f["eyes"] = [[round(x, 1), round(y, 1)] for x, y in f["eyes"]]
+            f["eyes"] = [[round(x, 1), round(y, 1)] for x, y in f["eyes"]]
         return faces
+
+    def _refine(self, frame, x, y, bw, bh):
+        """Exact face outline from the landmarker, run on a zoomed square crop around the box."""
+        side = 2.2 * max(bw, bh)
+        x0, y0 = x + bw / 2 - side / 2, y + bh / 2 - side / 2
+        k = self.CROP / side
+        M = np.float32([[k, 0, -x0 * k], [0, k, -y0 * k]])
+        crop = cv2.warpAffine(frame, M, (self.CROP, self.CROP), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_CONSTANT)
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        res = self.landmarker.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
+        best = None
+        for lms in res.face_landmarks:
+            pts = [[x0 + lms[i].x * side, y0 + lms[i].y * side] for i in FACE_OVAL]
+            p = np.array(pts)
+            cx, cy = p[:, 0].mean(), p[:, 1].mean()
+            # must be the same face YuNet found: center inside the box, similar size
+            if not (x <= cx <= x + bw and y - 0.3 * bh <= cy <= y + bh):
+                continue
+            if not (0.5 < (p[:, 0].max() - p[:, 0].min()) / bw < 2.0):
+                continue
+            eyes = [[x0 + lms[i].x * side, y0 + lms[i].y * side] for i in (LEFT_EYE, RIGHT_EYE)]
+            d = math.hypot(cx - (x + bw / 2), cy - (y + bh / 2))
+            if best is None or d < best[0]:
+                best = (d, {"pts": pts, "eyes": eyes, "src": "landmarker"})
+        return best[1] if best else None
 
 
 def brighten(rgb):
     lut = (np.linspace(0, 1, 256) ** 0.45 * 255).astype(np.uint8)  # gamma lift
     return cv2.LUT(rgb, lut)
-
-
-def _inside(pts, x, y):
-    p = np.array(pts)
-    return p[:, 0].min() <= x <= p[:, 0].max() and p[:, 1].min() <= y <= p[:, 1].max()
 
 
 def face_to_ellipse(face):
@@ -199,7 +207,9 @@ def face_to_ellipse(face):
     a, b = (u.max() - u.min()) / 2, (vmax - vmin) / 2
     cx, cy = cu * c - cv_ * s, cu * s + cv_ * c
     # Outline points lie on a near-ellipse, so a small factor makes the oval contain them all.
-    return [cx, cy, a * 1.05, b * 1.05, theta]
+    # A box (no outline) needs a bit more so the oval reaches the jaw/forehead corners.
+    k = 1.05 if face.get("src") == "landmarker" else 1.15
+    return [cx, cy, a * k, b * k, theta]
 
 
 def video_info(path):
@@ -285,25 +295,27 @@ def build_tracks(frames):
 
 
 def clean_track(track, n):
-    """Return (params[n,5], uncertainty[n]) where uncertainty = 0 for detected frames,
-    else the length of the gap the frame sits in (or distance to nearest detection)."""
+    """Return (params[n,10], uncertainty[n]): columns 0-4 = smoothed ellipse, 5-9 = the raw
+    (detected / interpolated) ellipse. Both are drawn, so smoothing can only ADD coverage and the
+    actual face is always inside the mask, even during fast motion.
+    uncertainty = 0 for detected frames, else the gap length (or distance to nearest detection)."""
     P = np.full((n, 5), np.nan)
     for i, e in track.items():
         P[i] = e
     valid = ~np.isnan(P[:, 0])
-    # Outliers: a center or size jump far from the median of nearby detections.
+    # Outliers: a detection far from where its two neighbours say the face should be (a one-frame
+    # glitch). Fast real motion moves the neighbours too, so it is tolerated.
     idx = np.flatnonzero(valid)
     drop = []
-    for k, i in enumerate(idx):
-        nb = idx[max(0, k - 3):k + 4]
-        nb = nb[nb != i]
-        if len(nb) < 2:
-            continue
-        med = np.median(P[nb], axis=0)
-        size = max(med[2], med[3], 1)
-        jump = math.hypot(P[i, 0] - med[0], P[i, 1] - med[1]) / size
-        ratio = max(P[i, 2] / max(med[2], 1), med[2] / max(P[i, 2], 1))
-        if jump > 0.8 or ratio > 1.6:
+    for k in range(1, len(idx) - 1):
+        a, i, b = idx[k - 1], idx[k], idx[k + 1]
+        t = (i - a) / (b - a)
+        exp = P[a] + t * (P[b] - P[a])
+        size = max(exp[2], exp[3], 1)
+        jump = math.hypot(P[i, 0] - exp[0], P[i, 1] - exp[1])
+        allowed = 0.8 * size + 0.5 * math.hypot(P[b, 0] - P[a, 0], P[b, 1] - P[a, 1])
+        ratio = max(P[i, 2] / max(exp[2], 1), exp[2] / max(P[i, 2], 1))
+        if jump > allowed or ratio > 1.8:
             drop.append(i)
     P[drop] = np.nan
     valid = ~np.isnan(P[:, 0])
@@ -321,9 +333,9 @@ def clean_track(track, n):
     unc[:idx[0]] = np.arange(idx[0], 0, -1)
     unc[idx[-1] + 1:] = np.arange(1, n - idx[-1])
     # Zero-lag smoothing (forward-backward EMA). Size never shrinks below the raw value.
-    S = filtfilt_ema(P, 0.5)
+    S = filtfilt_ema(P, 0.6)
     S[:, 2:4] = np.maximum(S[:, 2:4], P[:, 2:4])
-    return S, unc
+    return np.hstack([S, P]), unc
 
 
 def filtfilt_ema(x, alpha):
@@ -335,21 +347,26 @@ def filtfilt_ema(x, alpha):
     return ema(ema(x)[::-1])[::-1]
 
 
-def clean(data):
+def clean(data, max_gap_s=1.0):
     """Returns a list of (params[n,5], uncertainty[n], active[n]) per face track.
-    Long tracks are held to the video start/end. Very short tracks (< 5 detections, often false
-    positives) are only held for 1 s around their detections, so a stray blob doesn't stay all video."""
+    A face is covered where it was detected, across short gaps (<= max_gap_s, interpolated) and
+    for max_gap_s before its first / after its last detection. Longer gaps mean the face really
+    left (scene cut, person walked away), so nothing is drawn there."""
     n = len(data["frames"])
-    hold = int(round(data.get("fps", 30)))
+    hold = max(1, int(round(data.get("fps", 30) * max_gap_s)))
     out = []
     for t in build_tracks(data["frames"]):
         S, unc = clean_track(t, n)
         if S is None:
             continue
-        active = np.ones(n, bool)
-        if len(t) < 5:
-            active[:] = False
-            active[max(0, min(t) - hold):min(n, max(t) + hold + 1)] = True
+        det = np.zeros(n, bool)
+        det[list(t)] = True
+        idx = np.flatnonzero(det)
+        active = np.zeros(n, bool)
+        active[max(0, idx[0] - hold):min(n, idx[-1] + hold + 1)] = True
+        for a, b in zip(idx[:-1], idx[1:]):
+            if b - a - 1 > 2 * hold:  # long gap: cover only `hold` frames on each side
+                active[a + hold + 1:b - hold] = False
         out.append((S, unc, active))
     return out
 
@@ -359,7 +376,7 @@ def margin_for(base, unc):
     """Safety margin (fraction). Uncertain frames get more, growing with gap length."""
     if unc <= 0:
         return base
-    return base + min(0.75, 0.15 + 0.03 * unc)
+    return base + min(0.25, 0.05 + 0.01 * unc)
 
 
 def frame_ellipses(tracks, i, base_margin, n, pad=2):
@@ -369,9 +386,9 @@ def frame_ellipses(tracks, i, base_margin, n, pad=2):
         for j in range(max(0, i - pad), min(n, i + pad + 1)):
             if not active[j]:
                 continue
-            cx, cy, a, b, th = S[j]
             m = 1 + margin_for(base_margin, unc[j])
-            ells.append((cx, cy, a * m, b * m, math.degrees(th)))
+            for cx, cy, a, b, th in (S[j, :5], S[j, 5:]):  # smoothed + raw
+                ells.append((cx, cy, a * m, b * m, math.degrees(th)))
     return ells
 
 
@@ -406,9 +423,37 @@ def build_mask(shape, ells, feather, full=False):
 
 
 # ---------------------------------------------------------------- pass 4: render
+def content_box(src, n=None, frames=None, samples=20):
+    """Picture area inside static black letterbox bars (e.g. vertical videos with captions on a
+    black band). A row/column counts as bar only if >= half its pixels are near-black in >= 95% of
+    frames sampled across the video, and only bands touching the frame edge are trimmed."""
+    if frames is None:
+        n = n or video_info(src)[1]
+        frames = [grab_frame(src, int(i)) for i in np.linspace(0, max(0, n - 1), samples)]
+        frames = [f for f in frames if f is not None]
+    if not frames:
+        return None
+    gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
+    need = 0.95 if len(gray) >= 10 else 1.0
+
+    def band(axis):
+        dark = np.mean([np.median(g, axis=axis) < 12 for g in gray], axis=0) >= need
+        idx = np.flatnonzero(~dark)
+        return (idx[0], idx[-1] + 1) if len(idx) else (0, len(dark))
+
+    y0, y1 = band(1)
+    x0, x1 = band(0)
+    h, w = gray[0].shape
+    if (y1 - y0) * (x1 - x0) < 0.3 * w * h or (y0, y1, x0, x1) == (0, h, 0, w):
+        return None  # nothing to trim, or suspicious (very dark video): don't clip anything
+    return (int(x0), int(y0), int(x1), int(y1))
+
+
+
 class Renderer:
-    def __init__(self, settings):
+    def __init__(self, settings, content=None):
         self.s = settings
+        self.content = content  # (x0, y0, x1, y1) picture area inside letterbox bars, or None
         self.effect = settings["effect"]
         if self.effect not in EFFECTS:
             raise ValueError(f"Unknown effect {self.effect}; choose from {EFFECTS}")
@@ -427,16 +472,24 @@ class Renderer:
                 st = np.dstack([st, np.full(st.shape[:2], 255, np.uint8)])
             self.sticker = st
 
-    def apply(self, frame, ells, cur_ells):
+    def apply(self, frame, ells, cur_ells, face=None):
         """ells: union ellipses for the mask; cur_ells: this frame's ellipses (sticker placement)."""
         if not ells:
             return frame
-        face = max(max(e[2], e[3]) for e in ells) * 2  # largest face diameter (px)
+        if not face:  # real face diameter (px), before margins: drives pixel size + edge softness
+            face = max(max(e[2], e[3]) for e in ells) * 2
         feather = int(max(1, face * float(self.s.get("feather", 6)) / 100))
         mask, box = build_mask(frame.shape, ells, feather)
         if box is None:
             return frame
         x0, y0, x1, y1 = box
+        if self.content:  # never draw on static black bars (captions live there)
+            cx0, cy0, cx1, cy1 = self.content
+            mask = mask.copy()
+            mask[:max(0, cy0 - y0)] = 0
+            mask[max(0, cy1 - y0):] = 0
+            mask[:, :max(0, cx0 - x0)] = 0
+            mask[:, max(0, cx1 - x0):] = 0
         roi = frame[y0:y1, x0:x1].astype(np.float32)
         m = mask[:, :, None]
         if self.effect == "pixelate":
@@ -496,7 +549,7 @@ def cur_frame_ellipses(tracks, i, base_margin):
     for S, unc, active in tracks:
         if not active[i]:
             continue
-        cx, cy, a, b, th = S[i]
+        cx, cy, a, b, th = S[i, :5]
         m = 1 + margin_for(base_margin, unc[i])
         out.append((cx, cy, a * m, b * m, math.degrees(th)))
     return out
@@ -533,7 +586,7 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
     base = settings.get("margin", 25) / 100
     uncertain = int(sum(1 for i in range(n) if any(u[i] > 0 and a[i] for _, u, a in tracks)))
 
-    renderer = Renderer(settings)
+    renderer = Renderer(settings, content_box(src, n))
     fps, w, h = data["fps"], data["width"], data["height"]
     tmp = out.with_name(out.stem + ".tmp_video.mp4")
     writer = imageio_ffmpeg.write_frames(str(tmp), (w, h), fps=fps, codec="libx264",
@@ -549,7 +602,9 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
         if not ok:
             break
         ells = frame_ellipses(tracks, i, base, n, int(settings.get("pad_frames", 2)))
-        frame = renderer.apply(frame, ells, cur_frame_ellipses(tracks, i, base))
+        cur = cur_frame_ellipses(tracks, i, base)
+        raw = [2 * max(S[i, 2], S[i, 3]) for S, _, active in tracks if active[i]]
+        frame = renderer.apply(frame, ells, cur, max(raw) if raw else None)
         writer.send(np.ascontiguousarray(frame))
         i += 1
         if i % 10 == 0:
@@ -602,15 +657,17 @@ def preview_samples(src):
 
 def preview(src, settings):
     """Render the effect on start / middle / end frames. Returns BGR images."""
-    renderer = Renderer(settings)
+    samples = preview_samples(src)
+    renderer = Renderer(settings, content_box(src, None, [f for _, f, _ in samples]))
     base = settings.get("margin", 25) / 100
     images = []
-    for idx, frame, faces in preview_samples(src):
+    for idx, frame, faces in samples:
         ells = []
         for f in faces:
             cx, cy, a, b, th = face_to_ellipse(f)
             ells.append((cx, cy, a * (1 + base), b * (1 + base), math.degrees(th)))
-        images.append(renderer.apply(frame, ells, ells))
+        raw = [2 * max(face_to_ellipse(f)[2:4]) for f in faces]
+        images.append(renderer.apply(frame, ells, ells, max(raw) if raw else None))
     return images
 
 
