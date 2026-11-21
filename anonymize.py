@@ -259,27 +259,25 @@ def dedupe(ells):
 
 
 def build_tracks(frames):
-    """Greedy nearest-center association of per-frame faces into tracks of ellipses."""
+    """Associate per-frame faces into tracks of ellipses (greedy, closest pairs first)."""
     tracks = []  # each: dict(frame_idx -> ellipse)
-    last = []    # (track_id, ellipse, frame_idx)
+    last = {}    # track_id -> (ellipse, frame_idx)
     for i, faces in enumerate(frames):
         ells = dedupe([face_to_ellipse(f) for f in faces])
-        used = set()
-        for e in sorted(ells, key=lambda e: -e[2] * e[3]):
-            best, bd = None, None
-            for tid, le, li in last:
-                if tid in used or i - li > 60:
-                    continue
-                d = math.hypot(e[0] - le[0], e[1] - le[1]) / max(le[2], le[3], 1)
-                if d < 3.0 and (bd is None or d < bd):
-                    best, bd = tid, d
-            if best is None:
-                best = len(tracks)
+        pairs = sorted((math.hypot(e[0] - le[0], e[1] - le[1]) / max(le[2], le[3], 1), k, tid)
+                       for k, e in enumerate(ells) for tid, (le, li) in last.items() if i - li <= 60)
+        assigned, used = {}, set()
+        for d, k, tid in pairs:
+            if d < 3.0 and k not in assigned and tid not in used:
+                assigned[k] = tid
+                used.add(tid)
+        for k, e in enumerate(ells):
+            tid = assigned.get(k)
+            if tid is None:
+                tid = len(tracks)
                 tracks.append({})
-            tracks[best][i] = e
-            used.add(best)
-        for tid in used:
-            last = [t for t in last if t[0] != tid] + [(tid, tracks[tid][i], i)]
+            tracks[tid][i] = e
+            last[tid] = (e, i)
     return tracks
 
 
@@ -335,12 +333,21 @@ def filtfilt_ema(x, alpha):
 
 
 def clean(data):
+    """Returns a list of (params[n,5], uncertainty[n], active[n]) per face track.
+    Long tracks are held to the video start/end. Very short tracks (< 5 detections, often false
+    positives) are only held for 1 s around their detections, so a stray blob doesn't stay all video."""
     n = len(data["frames"])
+    hold = int(round(data.get("fps", 30)))
     out = []
     for t in build_tracks(data["frames"]):
         S, unc = clean_track(t, n)
-        if S is not None:
-            out.append((S, unc))
+        if S is None:
+            continue
+        active = np.ones(n, bool)
+        if len(t) < 5:
+            active[:] = False
+            active[max(0, min(t) - hold):min(n, max(t) + hold + 1)] = True
+        out.append((S, unc, active))
     return out
 
 
@@ -355,8 +362,10 @@ def margin_for(base, unc):
 def frame_ellipses(tracks, i, base_margin, n):
     """Ellipses (cx, cy, a, b, theta_deg) covering frame i: union over frames i-2..i+2."""
     ells = []
-    for S, unc in tracks:
+    for S, unc, active in tracks:
         for j in range(max(0, i - 2), min(n, i + 3)):
+            if not active[j]:
+                continue
             cx, cy, a, b, th = S[j]
             m = 1 + margin_for(base_margin, unc[j])
             ells.append((cx, cy, a * m, b * m, math.degrees(th)))
@@ -477,7 +486,9 @@ class Renderer:
 
 def cur_frame_ellipses(tracks, i, base_margin):
     out = []
-    for S, unc in tracks:
+    for S, unc, active in tracks:
+        if not active[i]:
+            continue
         cx, cy, a, b, th = S[i]
         m = 1 + margin_for(base_margin, unc[i])
         out.append((cx, cy, a * m, b * m, math.degrees(th)))
@@ -513,7 +524,7 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
     p(0.6, "Cleaning track")
     tracks = clean(data)
     base = settings.get("margin", 25) / 100
-    uncertain = int(sum(1 for i in range(n) if any(unc[i] > 0 for _, unc in tracks)))
+    uncertain = int(sum(1 for i in range(n) if any(u[i] > 0 and a[i] for _, u, a in tracks)))
 
     renderer = Renderer(settings)
     fps, w, h = data["fps"], data["width"], data["height"]
