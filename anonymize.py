@@ -532,7 +532,7 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None)
     elapsed = time.time() - t0
     stats = {"frames": n, "detected": detected, "uncertain": uncertain, "faces": len(tracks),
              "fps": n / elapsed if elapsed else 0, "seconds": elapsed, "cached": cached,
-             "out": str(out), "track": str(track_path)}
+             "out": str(out), "track": str(track_path), "data": data}
     stats["status"] = (f"{n:,} frames, {uncertain:,} uncertain frames covered with wider margin, "
                        f"{stats['fps']:.0f} fps")
     p(1.0, "Done")

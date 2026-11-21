@@ -47,9 +47,8 @@ def leak_check(path):
     return leaks, i
 
 
-def coverage_check(src, track_path, margin):
+def coverage_check(src, data, margin):
     """% of original frames (with a YuNet face) whose face box lies fully inside the mask."""
-    data = json.loads(Path(track_path).read_text())
     tracks = A.clean(data)
     n = len(data["frames"])
     _, _, w, h = A.video_info(src)
@@ -117,7 +116,7 @@ def main():
             s = dict(cfg, effect=eff)
             stats = A.process_video(clip, out, s, log=lambda m: None)
             leaks, nout = leak_check(out)
-            cov, nface, misses = coverage_check(clip, track, s["margin"])
+            cov, nface, misses = coverage_check(clip, stats["data"], s["margin"])
             row = {"clip": clip.stem, "effect": eff, "frames": stats["frames"], "out_frames": nout,
                    "uncertain": stats["uncertain"], "leaks": len(leaks), "coverage": round(cov, 2),
                    "yunet_frames": nface, "fps": round(stats["fps"], 1),
