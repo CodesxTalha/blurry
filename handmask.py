@@ -131,11 +131,11 @@ def load_or_detect_hands(path, cache_path, model_path, signature, progress=None,
     return frames
 
 
-def track_hands(frames, fps):
+def track_hands(frames, fps, max_gap_s=0.3):
     """Associate hands across frames and fill short gaps. Returns per frame a list of
     (pts[21x2], interpolated: bool)."""
     n = len(frames)
-    max_gap = max(2, int(round(0.3 * fps)))
+    max_gap = max(2, int(round(max_gap_s * fps)))
     tracks, last = [], {}
     for i, hands in enumerate(frames):
         used = set()
@@ -147,7 +147,7 @@ def track_hands(frames, fps):
                 if tid in used or i - li > max_gap + 1:
                     continue
                 d = np.hypot(*(c - lp.mean(0))) / max(s, 1)
-                if d < 1.0 and (bd is None or d < bd):
+                if d < 1.5 and (bd is None or d < bd):  # hands move fast
                     best, bd = tid, d
             if best is None:
                 best = len(tracks)
@@ -239,3 +239,102 @@ def hand_mask(pts, frame_shape, skin_prob=None, M=None, interpolated=False, feat
     else:
         soft = cv2.GaussianBlur(mf, (0, 0), 0.7)
     return np.maximum(mf, soft), (x0, y0, x1, y1)
+
+
+def full_hand_mask(hand_pts, frame_shape, feather_px=0):
+    """Whole-hand mask: each hand's outline (all 21 points) grown to cover the full fingers and
+    the gaps between them, for every hand position given (e.g. this frame +-1).
+    Returns a list of (mask_roi, box, centre, size) - one per separate hand area."""
+    H, W = frame_shape[:2]
+    if not hand_pts:
+        return []
+    allp = np.vstack([np.asarray(p, float) for p in hand_pts])
+    smax = max(hand_size(p) for p in hand_pts)
+    pad = int(0.3 * smax + 3 * feather_px + 6)
+    x0, y0 = int(max(0, allp[:, 0].min() - pad)), int(max(0, allp[:, 1].min() - pad))
+    x1, y1 = int(min(W, allp[:, 0].max() + pad + 1)), int(min(H, allp[:, 1].max() + pad + 1))
+    if x1 <= x0 or y1 <= y0:
+        return []
+    off = np.array([x0, y0], float)
+    m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    for p in hand_pts:
+        p = np.asarray(p, float)
+        g = 0.16 * hand_size(p)                       # finger thickness + skin beyond the points
+        hull = cv2.convexHull((p - off).astype(np.float32)).reshape(-1, 2)
+        c = hull.mean(0)
+        d = hull - c
+        n = np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-6)[:, None]
+        grown = hull + d / n * g                      # push the outline out by g
+        one = np.zeros_like(m)
+        cv2.fillPoly(one, [np.round(grown * 16).astype(np.int32)], 1, cv2.LINE_8, 4)
+        k = 2 * int(round(g * 0.6)) + 1
+        one = cv2.dilate(one, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))  # round the corners
+        m |= one
+    out = []
+    n_lab, lab, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
+    for k in range(1, n_lab):
+        part = (lab == k).astype(np.uint8)
+        part = cv2.dilate(part, np.ones((3, 3), np.uint8))
+        pf = part.astype(np.float32)
+        if feather_px >= 2:
+            kf = 2 * int(round(feather_px)) + 1
+            soft = cv2.GaussianBlur(cv2.dilate(part, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kf, kf))).astype(np.float32),
+                                    (0, 0), feather_px / 2)
+        else:
+            soft = cv2.GaussianBlur(pf, (0, 0), 0.7)
+        bx, by, bw, bh = stats[k, :4]
+        size = float(np.hypot(bw, bh)) * 0.6
+        out.append((np.maximum(pf, soft), (x0, y0, x1, y1), (x0 + cents[k][0], y0 + cents[k][1]), size))
+    return out
+
+
+def grown_hull_into(m, pts, off=(0, 0)):
+    """Draw one whole-hand area (outline of the 21 points pushed out to cover fingers) into m."""
+    p = np.asarray(pts, float) - np.asarray(off, float)
+    g = 0.16 * hand_size(p)
+    hull = cv2.convexHull(p.astype(np.float32)).reshape(-1, 2)
+    d = hull - hull.mean(0)
+    n = np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-6)[:, None]
+    one = np.zeros_like(m)
+    cv2.fillPoly(one, [np.round((hull + d / n * g) * 16).astype(np.int32)], 1, cv2.LINE_8, 4)
+    k = 2 * int(round(g * 0.6)) + 1
+    m |= cv2.dilate(one, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+
+
+def skin_hands(body_prob, faces, frame_shape):
+    """Hands found by skin colour/segmentation alone (for hands the hand detector misses: motion
+    blur, dim light, half out of frame): body-skin areas that are not the face, neck or chest."""
+    H, W = frame_shape[:2]
+    body = (body_prob >= 0.5).astype(np.uint8)
+    excl = np.zeros((H, W), np.uint8)
+    for cx, cy, a, b, th in faces:
+        cv2.ellipse(excl, ((float(cx), float(cy)), (float(2 * a * 1.7), float(2 * b * 1.5)), float(np.degrees(th))), 1, -1)
+        cv2.rectangle(excl, (int(cx - 1.1 * a), int(cy)), (int(cx + 1.1 * a), int(cy + 2.6 * b)), 1, -1)
+    cand = body & (1 - excl)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+    out = np.zeros_like(cand)
+    for k in range(1, n):
+        if st[k, 4] >= 0.0015 * H * W:  # ignore specks
+            part = (lab == k).astype(np.uint8)
+            g = int(max(6, 0.15 * math.sqrt(st[k, 4])))  # grow: a half-found hand becomes a whole hand
+            out |= cv2.dilate(part, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
+    return out & (1 - excl)
+
+
+def mask_items(m, feather_px=0):
+    """Split a full-frame hand mask into per-area ROI masks: [(mask_roi, box, centre, size)]."""
+    out = []
+    n, lab, st, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
+    H, W = m.shape
+    for k in range(1, n):
+        bx, by, bw, bh = st[k, :4]
+        pad = int(3 * feather_px + 4)
+        x0, y0, x1, y1 = max(0, bx - pad), max(0, by - pad), min(W, bx + bw + pad), min(H, by + bh + pad)
+        part = (lab[y0:y1, x0:x1] == k).astype(np.uint8)
+        part = cv2.dilate(part, np.ones((3, 3), np.uint8))
+        pf = part.astype(np.float32)
+        soft = cv2.GaussianBlur(pf, (0, 0), max(0.7, feather_px / 2)) if feather_px < 2 else \
+            cv2.GaussianBlur(cv2.dilate(part, cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                             (2 * int(round(feather_px)) + 1,) * 2)).astype(np.float32), (0, 0), feather_px / 2)
+        out.append((np.maximum(pf, soft), (x0, y0, x1, y1), (cents[k][0], cents[k][1]), float(np.hypot(bw, bh)) * 0.6))
+    return out

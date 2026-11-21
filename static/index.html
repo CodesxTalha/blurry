@@ -143,10 +143,14 @@
           <p class="muted small-text" id="mask-note"></p>
           <label class="switch-row" for="hands">
             <span class="switch-text"><strong>Blur hands too</strong>
-              <span class="muted small-text">Follows the exact shape of each hand and finger, cut at the wrist. Slower.</span></span>
+              <span class="muted small-text" id="hand-note">Covers every hand, cut at the wrist.</span></span>
             <input type="checkbox" id="hands" role="switch">
             <span class="switch" aria-hidden="true"></span>
           </label>
+          <div class="segmented two hidden" id="hand-seg" role="radiogroup" aria-label="Hand shape" style="margin-top:10px">
+            <button type="button" data-hand="full">Whole hand</button>
+            <button type="button" data-hand="exact">Exact fingers</button>
+          </div>
         </div>
 
         <div class="group">

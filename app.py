@@ -42,6 +42,7 @@ class Settings(BaseModel):
     mask: str = "face"
     edge_margin_px: float = 6
     hands: bool = False
+    hand_shape: str = "full"
 
 
 class Req(BaseModel):

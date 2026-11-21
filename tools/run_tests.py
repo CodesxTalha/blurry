@@ -104,6 +104,9 @@ def run(clip, mask, effect, blaze, haar=None, skin=None, hands=False):
             cov["ol_ok"] += ok
             if not ok:
                 cov["ol_miss"].append(i)
+        nonlocal hand_frames
+        if hands and hand_frames is None and (OUT / f"{clip}.hands.json").exists():
+            hand_frames = json.loads((OUT / f"{clip}.hands.json").read_text())["frames"]  # written by detection
         if hands and hand_frames is None:
             pass
         elif hands:  # every detected hand point inside the mask + hand skin left outside

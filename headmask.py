@@ -69,6 +69,21 @@ class HeadSegmenter:
         crop = self._crop(frame, M)
         return self._multi(crop, [classes])[0]
 
+    def full_frame_prob(self, frame, cls, width=640):
+        """Probability of one class over the whole frame (segmented at `width` px, upscaled)."""
+        h, w = frame.shape[:2]
+        k = min(1.0, width / w)
+        sm = cv2.resize(frame, (int(w * k), int(h * k)), interpolation=cv2.INTER_AREA) if k < 1 else frame
+        res = self.seg.segment(self.mp.Image(image_format=self.mp.ImageFormat.SRGB,
+                                             data=np.ascontiguousarray(cv2.cvtColor(sm, cv2.COLOR_BGR2RGB))))
+        p = res.confidence_masks[cls].numpy_view().astype(np.float32).reshape(sm.shape[:2])
+        if sm.mean() < 90:
+            sb = cv2.LUT(sm, _GAMMA)
+            res = self.seg.segment(self.mp.Image(image_format=self.mp.ImageFormat.SRGB,
+                                                 data=np.ascontiguousarray(cv2.cvtColor(sb, cv2.COLOR_BGR2RGB))))
+            p = np.maximum(p, res.confidence_masks[cls].numpy_view().astype(np.float32).reshape(sm.shape[:2]))
+        return cv2.resize(p, (w, h), interpolation=cv2.INTER_LINEAR)
+
     def multi_prob(self, frame, M, groups):
         """Like head_prob for several class groups at once (one segmentation pass)."""
         return self._multi(self._crop(frame, M), groups)
