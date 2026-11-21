@@ -21,6 +21,7 @@ import anonymize as A  # noqa: E402
 
 OUT = ROOT / "test" / "out" / "suite"
 CLIPS = ["input", "profile", "dark", "motion"]
+STRONG = 0.8  # BlazeFace scores real (uncovered) faces 0.9+; covered heads score ~0.5-0.6
 SETTINGS = dict(A.DEFAULTS, margin=0, feather=0, block_size=10, pad_frames=0)
 PLAN = ([(c, "oval", "pixelate") for c in CLIPS] +
         [(c, "head", "pixelate") for c in CLIPS] +
@@ -85,17 +86,22 @@ def run(clip, mask, effect, blaze):
     t = time.time()
     stats = A.process_video(src, out, s, log=lambda m: None, track_path=OUT / f"{clip}.track.json", mask_cb=cb)
     secs = time.time() - t
-    cap, leak_frames, i = cv2.VideoCapture(str(out)), [], 0
+    cap, leak_frames, i, top, strong = cv2.VideoCapture(str(out)), [], 0, 0.0, 0
     while True:
         ok, f = cap.read()
         if not ok:
             break
-        if blaze(f):
+        found = blaze(f)
+        if found:
             leak_frames.append(i)
+            sc = max(d[2] for d in found)
+            top = max(top, sc)
+            strong += sc >= STRONG
         i += 1
     pct = lambda k: round(100 * k / cov["frames"], 2) if cov["frames"] else 100.0
     return {"clip": clip, "mask": mask, "effect": effect, "frames": stats["frames"],
             "leaks": len(leak_frames), "leak_frames": leak_frames[:10], "yunet_hits": yunet_hits(out),
+            "blaze_max": round(top, 2), "blaze_strong": strong,
             "face_cov": pct(cov["face"]), "strict_cov": pct(cov["strict"]), "gt_frames": cov["frames"],
             "miss_frames": cov["miss"][:10], "fallback": stats["fallback"],
             "fps": round(stats["frames"] / secs, 1), "cached_track": stats["cached"]}
@@ -116,11 +122,11 @@ def main():
         print(json.dumps(r), flush=True)
         rows.append(r)
     (OUT / "results.json").write_text(json.dumps(rows, indent=1))
-    print("\n| clip | mask | effect | leaks (BlazeFace) | YuNet hits | face cov % | strict box cov % | oval fallbacks | fps |")
+    print("\n| clip | mask | effect | YuNet hits | BlazeFace >=0.8 | BlazeFace max | face cov % | oval fallbacks | fps |")
     print("|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print(f"| {r['clip']} | {r['mask']} | {r['effect']} | {r['leaks']} | {r['yunet_hits']} | {r['face_cov']} "
-              f"| {r['strict_cov']} | {r['fallback']} | {r['fps']} |")
+        print(f"| {r['clip']} | {r['mask']} | {r['effect']} | {r['yunet_hits']} | {r['blaze_strong']} | {r['blaze_max']} "
+              f"| {r['face_cov']} | {r['fallback']} | {r['fps']} |")
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ EFFECTS = ["pixelate", "blur", "solid", "sticker"]
 MASKS = ["oval", "head"]
 DETECT_WIDTH = 640
 YUNET_UNCONFIRMED = 0.8  # min YuNet score for a face the landmarker could not confirm
-TRACK_VERSION = 2
+TRACK_VERSION = 3
 
 MODEL_URLS = {
     "selfie_multiclass_256x256.tflite": "https://storage.googleapis.com/mediapipe-models/image_segmenter/"
@@ -48,6 +48,8 @@ MODEL_URLS = {
 FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400,
              377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109]
 LEFT_EYE, RIGHT_EYE = 33, 263
+# Nose tip / bridge, lips and mouth corners: in profile these stick out past the face oval.
+FACE_EXTRA = [1, 4, 5, 195, 0, 13, 14, 17, 61, 291]
 
 DEFAULTS = {"effect": "pixelate", "margin": 10, "block_size": 10, "blur_strength": 6,
             "color": "#000000", "sticker": str(DEFAULT_STICKER),
@@ -134,56 +136,98 @@ class Detector:
         return [] if faces is None else faces
 
     def __call__(self, frame_bgr, ts_ms=0):
-        """Return list of faces: {"pts": outline [[x,y],...] in full-res px, "eyes", "conf", "src"}."""
+        """Return list of faces: {"pts": outline [[x,y],...] in full-res px, "eyes", "conf", "src"}.
+        Search order: normal -> brightened (dim rooms) -> rotated +-35 / +-70 degrees (strong head
+        tilt, also brightened), stopping at the first pass that finds a face."""
         h, w = frame_bgr.shape[:2]
         scale = min(1.0, DETECT_WIDTH / max(w, h) * 1.5)  # long side <= 960 px: small faces survive
         small = cv2.resize(frame_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) \
             if scale < 1 else frame_bgr
-        boxes = self._yunet(small)
-        if len(boxes) == 0:  # dim room: retry on a brightened copy
-            boxes = self._yunet(brighten(small))
+        found = self._search(small, 0, scale)
+        retry = not found
+        if not found:
+            bright = brighten(small)
+            found = self._search(bright, 0, scale)
+            for rot in (35, -35, 70, -70):
+                if found:
+                    break
+                found = self._search(small, rot, scale) or self._search(bright, rot, scale)
         faces = []
-        for r in boxes:
-            x, y, bw, bh = (float(v) / scale for v in r[:4])
-            lm = r[4:14].reshape(5, 2) / scale
-            face = self._refine(frame_bgr, x, y, bw, bh)
-            if face is None and r[14] < YUNET_UNCONFIRMED:
+        gate = 0.6 if retry else YUNET_UNCONFIRMED  # hard frames: accept weaker unconfirmed boxes
+        for c in found:
+            face = self._refine(frame_bgr, c["cx"], c["cy"], c["size"], c["rot"])
+            if face is None and c["score"] < gate:
                 continue  # weak box the landmarker can't confirm: likely text/pattern, skip
             if face is None:  # landmarker couldn't read it (e.g. profile): use the box + forehead
-                y0 = y - 0.15 * bh
-                face = {"pts": [[x, y0], [x + bw, y0], [x + bw, y + bh], [x, y + bh]],
-                        "eyes": [lm[0].tolist(), lm[1].tolist()], "src": "yunet"}
-            face["conf"] = float(r[14])
+                face = {"pts": c["corners"], "eyes": c["eyes"], "src": "yunet"}
+            face["conf"] = c["score"]
             faces.append(face)
         for f in faces:
-            f["pts"] = [[round(x, 1), round(y, 1)] for x, y in f["pts"]]
-            f["eyes"] = [[round(x, 1), round(y, 1)] for x, y in f["eyes"]]
+            f["pts"] = [[round(float(x), 1), round(float(y), 1)] for x, y in f["pts"]]
+            f["eyes"] = [[round(float(x), 1), round(float(y), 1)] for x, y in f["eyes"]]
         return faces
 
-    def _refine(self, frame, x, y, bw, bh):
-        """Exact face outline from the landmarker, run on a zoomed square crop around the box."""
-        side = 2.2 * max(bw, bh)
-        x0, y0 = x + bw / 2 - side / 2, y + bh / 2 - side / 2
+    def _search(self, img, rot, scale):
+        """YuNet on img rotated by `rot` degrees (canvas grown so nothing is cut off).
+        Returns candidates mapped back to full-res frame coordinates."""
+        if rot:
+            h, w = img.shape[:2]
+            R = cv2.getRotationMatrix2D((w / 2, h / 2), rot, 1.0)
+            cos, sin = abs(R[0, 0]), abs(R[0, 1])
+            nw, nh = int(h * sin + w * cos), int(h * cos + w * sin)
+            R[0, 2] += nw / 2 - w / 2
+            R[1, 2] += nh / 2 - h / 2
+            img = cv2.warpAffine(img, R, (nw, nh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+            back = cv2.invertAffineTransform(R)
+        else:
+            back = np.float64([[1, 0, 0], [0, 1, 0]])
+        back = back / scale  # rotated-small px -> full-res px
+
+        def tf(pts):
+            pts = np.asarray(pts, np.float64).reshape(-1, 2)
+            return np.hstack([pts, np.ones((len(pts), 1))]) @ back.T
+
+        out = []
+        for r in self._yunet(img):
+            x, y, bw, bh = (float(v) for v in r[:4])
+            top = y - 0.15 * bh  # include the forehead
+            out.append({"cx": tf([[x + bw / 2, y + bh / 2]])[0, 0], "cy": tf([[x + bw / 2, y + bh / 2]])[0, 1],
+                        "size": max(bw, bh) / scale, "rot": rot, "score": float(r[14]),
+                        "corners": tf([[x, top], [x + bw, top], [x + bw, y + bh], [x, y + bh]]).tolist(),
+                        "eyes": tf(r[4:8]).tolist()})
+        return out
+
+    def _refine(self, frame, cx, cy, size, rot=0.0):
+        """Exact face outline from the landmarker, run on a zoomed square crop around the face,
+        rotated by `rot` degrees (the rotation that made the face upright for YuNet)."""
+        side = 2.2 * size
         k = self.CROP / side
-        M = np.float32([[k, 0, -x0 * k], [0, k, -y0 * k]])
-        crop = cv2.warpAffine(frame, M, (self.CROP, self.CROP), flags=cv2.INTER_LINEAR,
+        A = cv2.getRotationMatrix2D((cx, cy), rot, k)  # frame px -> crop px
+        A[0, 2] += self.CROP / 2 - cx
+        A[1, 2] += self.CROP / 2 - cy
+        crop = cv2.warpAffine(frame, A, (self.CROP, self.CROP), flags=cv2.INTER_LINEAR,
                               borderMode=cv2.BORDER_CONSTANT)
+        Ai = cv2.invertAffineTransform(A)
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
         res = self.landmarker.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
         best = None
         for lms in res.face_landmarks:
-            pts = [[x0 + lms[i].x * side, y0 + lms[i].y * side] for i in FACE_OVAL]
-            p = np.array(pts)
-            cx, cy = p[:, 0].mean(), p[:, 1].mean()
-            # must be the same face YuNet found: center inside the box, similar size
-            if not (x <= cx <= x + bw and y - 0.3 * bh <= cy <= y + bh):
+            def back(ids):
+                q = np.array([[lms[i].x * self.CROP, lms[i].y * self.CROP, 1.0] for i in ids])
+                return q @ Ai.T
+            oval = back(FACE_OVAL)
+            mx, my = oval[:, 0].mean(), oval[:, 1].mean()
+            # must be the same face YuNet found: centre near the box centre, similar size
+            d = math.hypot(mx - cx, my - cy)
+            if d > 0.6 * size:
                 continue
-            if not (0.5 < (p[:, 0].max() - p[:, 0].min()) / bw < 2.0):
+            area = cv2.contourArea(oval.astype(np.float32))
+            if not (0.25 < area / (size * size) < 3.0):
                 continue
-            eyes = [[x0 + lms[i].x * side, y0 + lms[i].y * side] for i in (LEFT_EYE, RIGHT_EYE)]
-            d = math.hypot(cx - (x + bw / 2), cy - (y + bh / 2))
+            pts = np.vstack([oval, back(FACE_EXTRA)])
             if best is None or d < best[0]:
-                best = (d, {"pts": pts, "eyes": eyes, "src": "landmarker"})
+                best = (d, {"pts": pts.tolist(), "eyes": back((LEFT_EYE, RIGHT_EYE)).tolist(),
+                            "src": "landmarker"})
         return best[1] if best else None
 
 
@@ -283,7 +327,7 @@ def build_tracks(frames):
     for i, faces in enumerate(frames):
         ells = dedupe([face_to_ellipse(f) for f in faces])
         pairs = sorted((math.hypot(e[0] - le[0], e[1] - le[1]) / max(le[2], le[3], 1), k, tid)
-                       for k, e in enumerate(ells) for tid, (le, li) in last.items() if i - li <= 60)
+                       for k, e in enumerate(ells) for tid, (le, li) in last.items() if i - li <= 600)
         assigned, used = {}, set()
         for d, k, tid in pairs:
             if d < 3.0 and k not in assigned and tid not in used:
@@ -320,7 +364,12 @@ def clean_track(track, n):
         jump = math.hypot(P[i, 0] - exp[0], P[i, 1] - exp[1])
         allowed = 0.8 * size + 0.5 * math.hypot(P[b, 0] - P[a, 0], P[b, 1] - P[a, 1])
         ratio = max(P[i, 2] / max(exp[2], 1), exp[2] / max(P[i, 2], 1))
-        if jump > allowed or ratio > 1.8:
+        # head roll: a bad mesh fit can come back rotated while position/size look fine
+        wrap = lambda x: (x + math.pi) % (2 * math.pi) - math.pi
+        roll_exp = P[a, 4] + t * wrap(P[b, 4] - P[a, 4])
+        neighbours_agree = abs(wrap(P[b, 4] - P[a, 4])) < 0.35
+        bad_roll = neighbours_agree and abs(wrap(P[i, 4] - roll_exp)) > 0.45
+        if jump > allowed or ratio > 1.8 or bad_roll:
             drop.append(i)
     P[drop] = np.nan
     valid = ~np.isnan(P[:, 0])
@@ -353,10 +402,12 @@ def filtfilt_ema(x, alpha):
 
 
 def clean(data, max_gap_s=0.25):
-    """Returns a list of (params[n,5], uncertainty[n], active[n]) per face track.
-    A face is covered where it was detected, across short gaps (<= max_gap_s, interpolated) and
-    for max_gap_s before its first / after its last detection. Longer gaps mean the face really
-    left (scene cut, person walked away), so nothing is drawn there."""
+    """Returns a list of (params[n,10], uncertainty[n], active[n]) per face track.
+    A face is covered where it was detected and for max_gap_s before its first / after its last
+    detection. A gap between two detections is filled (interpolated) when the face is at about the
+    same place on both sides - the person is still there, just hard to detect (dark, turned,
+    tilted) - however long it is. A gap across a big jump (scene cut, person moved away) is only
+    bridged for max_gap_s on each side."""
     n = len(data["frames"])
     hold = max(1, int(round(data.get("fps", 30) * max_gap_s)))
     out = []
@@ -370,7 +421,11 @@ def clean(data, max_gap_s=0.25):
         active = np.zeros(n, bool)
         active[max(0, idx[0] - hold):min(n, idx[-1] + hold + 1)] = True
         for a, b in zip(idx[:-1], idx[1:]):
-            if b - a - 1 > 2 * hold:  # long gap: cover only `hold` frames on each side
+            if b - a - 1 <= 2 * hold:
+                continue
+            ea, eb = t[a], t[b]
+            same_place = math.hypot(ea[0] - eb[0], ea[1] - eb[1]) <= 1.5 * max(ea[2], ea[3], eb[2], eb[3])
+            if not same_place:  # face jumped: cover only `hold` frames on each side
                 active[a + hold + 1:b - hold] = False
         out.append((S, unc, active))
     return out
