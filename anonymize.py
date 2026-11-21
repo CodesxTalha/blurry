@@ -372,30 +372,34 @@ def frame_ellipses(tracks, i, base_margin, n):
     return ells
 
 
-def build_mask(shape, ells, feather):
-    """Float mask in [0,1]. Feathering grows outward so every ellipse is fully covered."""
+def build_mask(shape, ells, feather, full=False):
+    """Feathered mask in [0,1], computed only inside the faces' bounding box (fast).
+    Feathering grows outward so every ellipse stays fully covered (core = 1).
+    Returns (mask_roi, (x0, y0, x1, y1)), or the full-frame mask if full=True."""
     h, w = shape[:2]
-    mask = np.zeros((h, w), np.float32)
+    empty = (np.zeros((h, w), np.float32) if full else None), None
     if not ells:
-        return mask, None
-    hard = np.zeros((h, w), np.uint8)
+        return empty
+    pad = 3 * feather + 2
+    x0 = int(max(0, min(e[0] - max(e[2], e[3]) for e in ells) - pad))
+    y0 = int(max(0, min(e[1] - max(e[2], e[3]) for e in ells) - pad))
+    x1 = int(min(w, max(e[0] + max(e[2], e[3]) for e in ells) + pad + 1))
+    y1 = int(min(h, max(e[1] + max(e[2], e[3]) for e in ells) + pad + 1))
+    if x1 <= x0 or y1 <= y0:
+        return empty
+    hard = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    core = np.zeros_like(hard)
     for cx, cy, a, b, th in ells:
-        cv2.ellipse(hard, ((cx, cy), (2 * (a + feather), 2 * (b + feather)), th), 255, -1)
-    ys, xs = np.nonzero(hard)
-    if len(xs) == 0:
-        return mask, None
-    pad = feather * 2 + 2
-    x0, y0 = max(0, xs.min() - pad), max(0, ys.min() - pad)
-    x1, y1 = min(w, xs.max() + pad + 1), min(h, ys.max() + pad + 1)
-    roi = hard[y0:y1, x0:x1].astype(np.float32) / 255
-    sigma = max(feather / 2, 0.5)
-    mask[y0:y1, x0:x1] = cv2.GaussianBlur(roi, (0, 0), sigma)
-    # Keep the core (the un-feathered ellipses) at exactly 1.
-    core = np.zeros((h, w), np.uint8)
-    for cx, cy, a, b, th in ells:
-        cv2.ellipse(core, ((cx, cy), (2 * a, 2 * b), th), 1, -1)
-    mask = np.maximum(mask, core.astype(np.float32))
-    return mask, (x0, y0, x1, y1)
+        c = (cx - x0, cy - y0)
+        cv2.ellipse(hard, (c, (2 * (a + feather), 2 * (b + feather)), th), 255, -1)
+        cv2.ellipse(core, (c, (2 * a, 2 * b), th), 255, -1)
+    roi = cv2.GaussianBlur(hard, (0, 0), max(feather / 2, 0.5))
+    roi = np.maximum(roi, core).astype(np.float32) / 255
+    if full:
+        mask = np.zeros((h, w), np.float32)
+        mask[y0:y1, x0:x1] = roi
+        return mask, (x0, y0, x1, y1)
+    return roi, (x0, y0, x1, y1)
 
 
 # ---------------------------------------------------------------- pass 4: render
@@ -431,7 +435,7 @@ class Renderer:
             return frame
         x0, y0, x1, y1 = box
         roi = frame[y0:y1, x0:x1].astype(np.float32)
-        m = mask[y0:y1, x0:x1, None]
+        m = mask[:, :, None]
         if self.effect == "pixelate":
             fx = self._pixelate(frame[y0:y1, x0:x1], face)
         elif self.effect == "solid":

@@ -69,7 +69,7 @@ def coverage_check(src, data, margin):
         with_face += 1
         ells = A.frame_ellipses(tracks, i, margin / 100, n)
         face = max(max(e[2], e[3]) for e in ells) * 2 if ells else 0
-        mask, _ = A.build_mask(fr.shape, ells, int(max(3, face * 0.06)))
+        mask, _ = A.build_mask(fr.shape, ells, int(max(3, face * 0.06)), full=True)
         ok_all = ok_feat = True
         for x, y, bw, bh, _, lm in boxes:
             for px, py in lm:
