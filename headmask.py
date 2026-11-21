@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 CROP = 256
+_GAMMA = (np.linspace(0, 1, 256) ** 0.45 * 255).astype(np.uint8)
 HAIR, FACE_SKIN = 1, 3  # selfie_multiclass classes: 0 bg, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 other
 MODEL = "selfie_multiclass_256x256.tflite"
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/"
@@ -62,6 +63,8 @@ class HeadSegmenter:
             crop = cv2.resize(big, (CROP, CROP), interpolation=cv2.INTER_AREA)
         else:
             crop = cv2.warpAffine(frame, M, (CROP, CROP), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        if crop.mean() < 90:  # dark room: dark hair vs dark wall separates much better brightened
+            crop = cv2.LUT(crop, _GAMMA)
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
         res = self.seg.segment(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
         cm = res.confidence_masks
@@ -91,8 +94,9 @@ def head_region_poly(ell):
 
 
 def safety_poly(ell):
-    """Slightly smaller face oval: always covered, even if segmentation fails."""
-    return _ellipse_poly(ell, 0.92, 0.92)
+    """The face oval (smallest oval containing the whole face outline, jaw included):
+    always covered, even if segmentation misses part of the face."""
+    return _ellipse_poly(ell, 1.0, 1.0)
 
 
 def _fill_holes(m):
@@ -107,7 +111,7 @@ def _fill_holes(m):
     return out
 
 
-def head_mask(prob, M, ell_raw, frame_shape, dilate_px, feather_px):
+def head_mask(prob, M, ell_raw, frame_shape, dilate_px, feather_px, safe_poly=None):
     """Build the full-res head mask for one face.
     prob: 256x256 head probability (already time-averaged) on the crop given by M.
     ell_raw: the face ellipse as detected in this frame. Returns (mask_roi float32, box, fell_back)."""
@@ -130,7 +134,8 @@ def head_mask(prob, M, ell_raw, frame_shape, dilate_px, feather_px):
     clip = np.zeros((rh, rw), np.uint8)
     cv2.fillPoly(clip, [np.round((region - off) * 16).astype(np.int32)], 1, cv2.LINE_8, 4)
     safe = np.zeros((rh, rw), np.uint8)
-    cv2.fillPoly(safe, [np.round((safety_poly(ell_raw) - off) * 16).astype(np.int32)], 1, cv2.LINE_8, 4)
+    sp = safety_poly(ell_raw) if safe_poly is None else np.asarray(safe_poly, np.float64)
+    cv2.fillPoly(safe, [np.round((sp - off) * 16).astype(np.int32)], 1, cv2.LINE_8, 4)
 
     seg = ((p >= 0.4) & (clip > 0)).astype(np.uint8)
     # reliability: the face itself must read as head, and the mask must not flood the region
@@ -161,9 +166,11 @@ def head_mask(prob, M, ell_raw, frame_shape, dilate_px, feather_px):
     return np.maximum(core, soft), (x0, y0, x1, y1), False
 
 
-def pixelate_anchored(frame, box, block, anchor):
+def pixelate_anchored(frame, box, block, anchor, mask=None):
     """Mosaic of frame[box] whose grid is anchored to `anchor` (the face centre), so blocks move
-    with the head instead of shimmering when the box changes."""
+    with the head instead of shimmering when the box changes. With `mask` (same size as the box),
+    each block averages only the pixels inside the mask, so blocks on the edge never pick up the
+    background and the edge stays one clean line."""
     H, W = frame.shape[:2]
     x0, y0, x1, y1 = box
     ax, ay = int(round(anchor[0])), int(round(anchor[1]))
@@ -176,6 +183,14 @@ def pixelate_anchored(frame, box, block, anchor):
     src = cv2.copyMakeBorder(frame[max(0, gy0):min(H, gy1), max(0, gx0):min(W, gx1)],
                              max(0, -gy0), max(0, gy1 - H), max(0, -gx0), max(0, gx1 - W),
                              cv2.BORDER_REPLICATE)
-    small = cv2.resize(src, (nx, ny), interpolation=cv2.INTER_AREA)
+    if mask is None:
+        small = cv2.resize(src, (nx, ny), interpolation=cv2.INTER_AREA)
+    else:
+        wgt = np.zeros(src.shape[:2], np.float32)
+        wgt[y0 - gy0:y1 - gy0, x0 - gx0:x1 - gx0] = (mask > 0.5).astype(np.float32)
+        num = cv2.resize(src.astype(np.float32) * wgt[:, :, None], (nx, ny), interpolation=cv2.INTER_AREA)
+        den = cv2.resize(wgt, (nx, ny), interpolation=cv2.INTER_AREA)[:, :, None]
+        plain = cv2.resize(src, (nx, ny), interpolation=cv2.INTER_AREA).astype(np.float32)
+        small = np.where(den > 1e-4, num / np.maximum(den, 1e-4), plain).clip(0, 255).astype(np.uint8)
     big = cv2.resize(small, (nx * block, ny * block), interpolation=cv2.INTER_NEAREST)
     return big[y0 - gy0:y1 - gy0, x0 - gx0:x1 - gx0]

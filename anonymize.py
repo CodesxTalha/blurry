@@ -31,7 +31,9 @@ CONFIG_PATH = ROOT / "config.json"
 DEFAULT_STICKER = ROOT / "assets" / "sticker.png"
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
 EFFECTS = ["pixelate", "blur", "solid", "sticker"]
-MASKS = ["oval", "head"]
+MASKS = ["face", "head", "oval"]  # face = exact face outline (default), head = hair+face cutout, oval = legacy
+K_SHAPE = 96  # face contour stored as K radii around the face (so it can be interpolated over gaps)
+PHI = np.linspace(0, 2 * np.pi, K_SHAPE, endpoint=False)
 DETECT_WIDTH = 640
 YUNET_UNCONFIRMED = 0.8  # min YuNet score for a face the landmarker could not confirm
 TRACK_VERSION = 3
@@ -56,7 +58,7 @@ DEFAULTS = {"effect": "pixelate", "margin": 10, "block_size": 10, "blur_strength
             "feather": 6,      # border blur: soft edge width, % of face size (0 = hard edge)
             "pad_frames": 0,   # motion padding: also cover the face's position +-N frames (0 = exact)
             "crf": 18,         # output quality (x264 CRF: lower = better/larger)
-            "mask": "oval",    # "oval" (face oval) or "head" (hair + face cutout, segmentation)
+            "mask": "face",    # "face" (exact face outline), "head" (hair + face cutout), "oval" (legacy)
             "edge_margin_px": 6}  # head mode: grow the cutout by this many pixels
 
 
@@ -236,29 +238,164 @@ def brighten(rgb):
     return cv2.LUT(rgb, lut)
 
 
-def face_to_ellipse(face):
-    """Outline points -> (cx, cy, a, b, theta) oriented along the eye line."""
-    p = np.array(face["pts"], float)
+def _min_enclosing_ellipse(P, tol=1e-2, iters=400):
+    """Smallest-area ellipse containing all points P (Khachiyan's algorithm).
+    Returns centre c and matrix A with (x-c)^T A (x-c) <= 1 for every point."""
+    mu, sc = P.mean(0), max(P.std(), 1e-6)
+    Pn = (P - mu) / sc                      # normalise for numerical stability
+    N, d = Pn.shape
+    Q = np.vstack([Pn.T, np.ones(N)])
+    u = np.full(N, 1.0 / N)
+    for _ in range(iters):
+        X = (Q * u) @ Q.T
+        M = np.einsum("ij,ji->i", Q.T @ np.linalg.inv(X), Q)
+        j = int(np.argmax(M))
+        step = (M[j] - d - 1) / ((d + 1) * (M[j] - 1))
+        nu = (1 - step) * u
+        nu[j] += step
+        done = np.linalg.norm(nu - u) < tol
+        u = nu
+        if done:
+            break
+    c = Pn.T @ u
+    A = np.linalg.inv((Pn.T * u) @ Pn - np.outer(c, c)) / d
+    return c * sc + mu, A / (sc * sc)
+
+
+def _eye_angle(face):
     if face.get("eyes"):
         (lx, ly), (rx, ry) = face["eyes"]
         theta = math.atan2(ry - ly, rx - lx)
         if abs(theta) > math.pi / 2:  # keep upright orientation
             theta -= math.copysign(math.pi, theta)
-    else:
-        theta = 0.0
+        return theta
+    return 0.0
+
+
+def _face_points(face):
+    """All face points (outline, nose, lips) plus the forehead up to the hairline: the mesh outline
+    stops at the upper forehead, so the upper outline points are repeated 20% of the face height
+    higher."""
+    p = np.array(face["pts"], float)
+    theta = _eye_angle(face)
     c, s = math.cos(theta), math.sin(theta)
-    u = p[:, 0] * c + p[:, 1] * s           # rotated coordinates
+    u = p[:, 0] * c + p[:, 1] * s
     v = -p[:, 0] * s + p[:, 1] * c
     vmin, vmax = v.min(), v.max()
-    if face.get("src") == "landmarker":
-        vmin -= 0.2 * (vmax - vmin)  # outline stops at upper forehead; extend to the hairline
-    cu, cv_ = (u.min() + u.max()) / 2, (vmin + vmax) / 2
-    a, b = (u.max() - u.min()) / 2, (vmax - vmin) / 2
-    cx, cy = cu * c - cv_ * s, cu * s + cv_ * c
-    # Outline points lie on a near-ellipse, so a small factor makes the oval contain them all.
-    # A box (no outline) needs a bit more so the oval reaches the jaw/forehead corners.
-    k = 1.05 if face.get("src") == "landmarker" else 1.15
-    return [cx, cy, a * k, b * k, theta]
+    top = v < vmin + 0.45 * (vmax - vmin)
+    U = np.concatenate([u, u[top]])
+    V = np.concatenate([v, v[top] - 0.2 * (vmax - vmin)])
+    return np.stack([U * c - V * s, U * s + V * c], 1)
+
+
+def face_shape(face, ell):
+    """Exact face contour as K_SHAPE radii (fractions of the face oval) at angles PHI in the
+    oval's own frame. The contour is the convex hull of every face point (jaw, chin, cheeks,
+    forehead to the hairline, nose and lips). Detector boxes without an outline get the oval."""
+    if face.get("src") != "landmarker":
+        return np.ones(K_SHAPE)
+    cx, cy, a, b, th = ell
+    pts = _face_points(face)
+    c, s = math.cos(th), math.sin(th)
+    dx, dy = pts[:, 0] - cx, pts[:, 1] - cy
+    q = np.stack([(dx * c + dy * s) / a, (-dx * s + dy * c) / b], 1)
+    hull = cv2.convexHull(q.astype(np.float32)).reshape(-1, 2).astype(np.float64)
+    e0, e1 = hull, np.roll(hull, -1, 0)
+    d = e1 - e0
+    rx, ry = np.cos(PHI)[:, None], np.sin(PHI)[:, None]
+    det = -rx * d[None, :, 1] + ry * d[None, :, 0]           # ray t*r meets edge e0 + s*d
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = (-e0[None, :, 0] * d[None, :, 1] + e0[None, :, 1] * d[None, :, 0]) / det
+        sv = (rx * e0[None, :, 1] - ry * e0[None, :, 0]) / det
+    ok = (np.abs(det) > 1e-12) & (t > 0) & (sv >= -1e-9) & (sv <= 1 + 1e-9)
+    rho = np.where(ok, t, np.inf).min(1)
+    rho[~np.isfinite(rho)] = 1.0
+    return np.clip(rho, 0.05, 1.0)
+
+
+def face_polygon(ell, rho, scale=1.0, up=4):
+    """Smooth closed contour (pixel coordinates) from an oval + contour radii.
+    The radii are upsampled with a periodic Catmull-Rom spline, never going inside the straight
+    line between samples, so the contour always encloses the stored face shape."""
+    cx, cy, a, b, th = ell
+    r = np.asarray(rho, float)
+    n = len(r)
+    t = np.linspace(0, 1, up, endpoint=False)
+    p0, p1, p2, p3 = np.roll(r, 1), r, np.roll(r, -1), np.roll(r, -2)
+    cr = 0.5 * ((2 * p1)[:, None] + (-p0 + p2)[:, None] * t + (2 * p0 - 5 * p1 + 4 * p2 - p3)[:, None] * t ** 2
+                + (-p0 + 3 * p1 - 3 * p2 + p3)[:, None] * t ** 3)
+    lin = p1[:, None] * (1 - t) + p2[:, None] * t
+    rr = (np.maximum(cr, lin) * scale).reshape(-1)
+    ph = (PHI[:, None] + t * (2 * np.pi / n)).reshape(-1)
+    u, v = a * rr * np.cos(ph), b * rr * np.sin(ph)
+    c, s = math.cos(th), math.sin(th)
+    return np.stack([cx + u * c - v * s, cy + u * s + v * c], 1)
+
+
+def build_mask_poly(shape, polys, feather):
+    """Mask from face contours: core = filled contours grown by 1 px (so the edge never falls
+    inside the face), plus a thin outward anti-aliased edge (or a wider feather).
+    Returns (mask_roi float32, (x0, y0, x1, y1)) or (None, None)."""
+    h, w = shape[:2]
+    if not polys:
+        return None, None
+    allp = np.vstack(polys)
+    pad = int(3 * feather + 4)
+    x0 = int(max(0, math.floor(allp[:, 0].min()) - pad))
+    y0 = int(max(0, math.floor(allp[:, 1].min()) - pad))
+    x1 = int(min(w, math.ceil(allp[:, 0].max()) + pad + 1))
+    y1 = int(min(h, math.ceil(allp[:, 1].max()) + pad + 1))
+    if x1 <= x0 or y1 <= y0:
+        return None, None
+    core = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    off = np.array([x0, y0], np.float64)
+    for p in polys:  # one at a time: fillPoly with several polygons uses even-odd fill (overlaps vanish)
+        cv2.fillPoly(core, [np.round((p - off) * 16).astype(np.int32)], 255, cv2.LINE_8, 4)
+    core = cv2.dilate(core, np.ones((3, 3), np.uint8))
+    if feather >= 2:
+        k = 2 * int(round(feather)) + 1
+        grown = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        soft = cv2.GaussianBlur(grown, (0, 0), feather / 2)
+    else:
+        soft = cv2.GaussianBlur(core, (0, 0), 0.7)
+    return np.maximum(core, soft).astype(np.float32) / 255, (x0, y0, x1, y1)
+
+
+def track_polygon(S, unc, j, base):
+    """Face contour of a track at frame j (as detected, or interpolated across a short gap)."""
+    m = 1 + margin_for(base, unc[j])
+    return face_polygon(S[j, 5:10], S[j, 10:], m)
+
+
+def face_to_ellipse(face):
+    """Face points -> (cx, cy, a, b, theta): the SMALLEST oval that contains the whole face
+    outline (jaw corners, chin, nose tip in profile) plus the forehead up to the hairline.
+    `a` is the half-width along the eye line (angle theta), `b` the half-height."""
+    p = np.array(face["pts"], float)
+    theta = _eye_angle(face)
+    c, s = math.cos(theta), math.sin(theta)
+    u = p[:, 0] * c + p[:, 1] * s           # rotated coordinates (u along the eyes, v down the face)
+    v = -p[:, 0] * s + p[:, 1] * c
+    if face.get("src") != "landmarker":
+        # a detector box (no outline): oval through the box with room for the jaw corners
+        cu, cv_ = (u.min() + u.max()) / 2, (v.min() + v.max()) / 2
+        a, b = (u.max() - u.min()) / 2 * 1.2, (v.max() - v.min()) / 2 * 1.2
+        return [cu * c - cv_ * s, cu * s + cv_ * c, a, b, theta]
+    P = _face_points(face)
+    hull = cv2.convexHull(P.astype(np.float32)).reshape(-1, 2).astype(np.float64)
+    centre, A = _min_enclosing_ellipse(hull)  # depends only on the hull: ~20 points, fast
+    w, vec = np.linalg.eigh(A)
+    axes = 1 / np.sqrt(w)
+    k = int(np.argmax(np.abs(vec.T @ np.array([c, s]))))  # axis closest to the eye line
+    d = vec[:, k] if vec[:, k] @ np.array([c, s]) >= 0 else -vec[:, k]
+    th = math.atan2(d[1], d[0])
+    a, b = axes[k], axes[1 - k]
+    # guarantee containment exactly (the iteration stops within a tolerance), +1% for rounding
+    ct, st = math.cos(th), math.sin(th)
+    dx, dy = P[:, 0] - centre[0], P[:, 1] - centre[1]
+    r = np.sqrt(((dx * ct + dy * st) / a) ** 2 + ((-dx * st + dy * ct) / b) ** 2).max()
+    k2 = max(1.0, r) * 1.01
+    return [float(centre[0]), float(centre[1]), float(a * k2), float(b * k2), th]
 
 
 def video_info(path):
@@ -325,7 +462,7 @@ def build_tracks(frames):
     tracks = []  # each: dict(frame_idx -> ellipse)
     last = {}    # track_id -> (ellipse, frame_idx)
     for i, faces in enumerate(frames):
-        ells = dedupe([face_to_ellipse(f) for f in faces])
+        ells = dedupe([(lambda e, f=f: e + list(face_shape(f, e)))(face_to_ellipse(f)) for f in faces])
         pairs = sorted((math.hypot(e[0] - le[0], e[1] - le[1]) / max(le[2], le[3], 1), k, tid)
                        for k, e in enumerate(ells) for tid, (le, li) in last.items() if i - li <= 600)
         assigned, used = {}, set()
@@ -348,7 +485,7 @@ def clean_track(track, n):
     (detected / interpolated) ellipse. Both are drawn, so smoothing can only ADD coverage and the
     actual face is always inside the mask, even during fast motion.
     uncertainty = 0 for detected frames, else the gap length (or distance to nearest detection)."""
-    P = np.full((n, 5), np.nan)
+    P = np.full((n, len(next(iter(track.values())))), np.nan)
     for i, e in track.items():
         P[i] = e
     valid = ~np.isnan(P[:, 0])
@@ -378,7 +515,7 @@ def clean_track(track, n):
     if len(idx) == 0:
         return None, None
     P[idx, 4] = np.unwrap(P[idx, 4])
-    for c in range(5):  # linear interpolation inside, hold at the ends
+    for c in range(P.shape[1]):  # linear interpolation inside, hold at the ends
         P[:, c] = np.interp(np.arange(n), idx, P[idx, c])
     # Uncertainty: gap length for interior gaps, distance to nearest detection at the ends.
     for a, b in zip(idx[:-1], idx[1:]):
@@ -387,9 +524,9 @@ def clean_track(track, n):
     unc[:idx[0]] = np.arange(idx[0], 0, -1)
     unc[idx[-1] + 1:] = np.arange(1, n - idx[-1])
     # Zero-lag smoothing (forward-backward EMA). Size never shrinks below the raw value.
-    S = filtfilt_ema(P, 0.6)
+    S = filtfilt_ema(P[:, :5], 0.6)
     S[:, 2:4] = np.maximum(S[:, 2:4], P[:, 2:4])
-    return np.hstack([S, P]), unc
+    return np.hstack([S, P]), unc  # cols 0-4 smoothed oval, 5-9 raw oval, 10+ contour radii
 
 
 def filtfilt_ema(x, alpha):
@@ -399,6 +536,26 @@ def filtfilt_ema(x, alpha):
             out[i] = alpha * v[i] + (1 - alpha) * out[i - 1]
         return out
     return ema(ema(x)[::-1])[::-1]
+
+
+class Track(tuple):
+    """(S, unc, active) plus .extra = {frame: detection} for detections rejected as glitches.
+    Those frames use the rebuilt face AND the rejected detection (when unsure, cover more)."""
+
+
+def merge_masks(m1, b1, m2, b2):
+    """Union of two ROI masks."""
+    if b1 is None:
+        return m2, b2
+    if b2 is None:
+        return m1, b1
+    x0, y0 = min(b1[0], b2[0]), min(b1[1], b2[1])
+    x1, y1 = max(b1[2], b2[2]), max(b1[3], b2[3])
+    out = np.zeros((y1 - y0, x1 - x0), np.float32)
+    for m, b in ((m1, b1), (m2, b2)):
+        sl = out[b[1] - y0:b[3] - y0, b[0] - x0:b[2] - x0]
+        np.maximum(sl, m, out=sl)
+    return out, (x0, y0, x1, y1)
 
 
 def clean(data, max_gap_s=0.25):
@@ -415,6 +572,7 @@ def clean(data, max_gap_s=0.25):
         S, unc = clean_track(t, n)
         if S is None:
             continue
+        dropped = {i: t[i] for i in range(n) if i in t and unc[i] > 0}
         det = np.zeros(n, bool)
         det[list(t)] = True
         idx = np.flatnonzero(det)
@@ -427,7 +585,9 @@ def clean(data, max_gap_s=0.25):
             same_place = math.hypot(ea[0] - eb[0], ea[1] - eb[1]) <= 1.5 * max(ea[2], ea[3], eb[2], eb[3])
             if not same_place:  # face jumped: cover only `hold` frames on each side
                 active[a + hold + 1:b - hold] = False
-        out.append((S, unc, active))
+        tr = Track((S, unc, active))
+        tr.extra = dropped
+        out.append(tr)
     return out
 
 
@@ -448,7 +608,7 @@ def frame_ellipses(tracks, i, base_margin, n, pad=0):
             if not active[j]:
                 continue
             m = 1 + margin_for(base_margin, unc[j])
-            cx, cy, a, b, th = S[j, 5:]  # the face exactly as detected in that frame
+            cx, cy, a, b, th = S[j, 5:10]  # the face exactly as detected in that frame
             ells.append((cx, cy, a * m, b * m, math.degrees(th)))
     return ells
 
@@ -584,7 +744,7 @@ class Renderer:
             src = out[y0:y1, x0:x1]
             if self.effect == "pixelate":
                 block = max(4, int(round(face * self.s.get("block_size", 10) / 100)))
-                fx = HM.pixelate_anchored(out, (x0, y0, x1, y1), block, it["anchor"])
+                fx = HM.pixelate_anchored(out, (x0, y0, x1, y1), block, it["anchor"], mask)
             elif self.effect == "solid":
                 fx = np.empty_like(src); fx[:] = self.color
             else:
@@ -689,6 +849,8 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
     fallback = 0
     if settings.get("mask") == "head":
         fallback = render_head(src, n, tracks, settings, renderer, writer, p, mask_cb)
+    elif settings.get("mask", "face") == "face":
+        render_face(src, n, tracks, settings, renderer, writer, p, mask_cb)
     else:
         cap = cv2.VideoCapture(str(src))
         i = 0
@@ -728,11 +890,53 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
 
 def _head_params(S, unc, i, base, settings):
     """Per-face head-mask parameters at frame i (raw ellipse = exact face this frame)."""
-    raw = S[i, 5:]
+    raw = S[i, 5:10]
     r = max(raw[2], raw[3])
     m = margin_for(base, unc[i])
     dilate = float(settings.get("edge_margin_px", 6)) + m * r
     return raw, dilate
+
+
+def render_face(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
+    """Face-outline render pass: each face masked by its exact contour (jaw, chin, cheeks,
+    forehead to the hairline), mosaic anchored to the face and averaged only inside the face."""
+    base = settings.get("margin", 25) / 100
+    pad = int(settings.get("pad_frames", 0))
+    sizes = [filtfilt_ema(2 * np.maximum(S[:, 7], S[:, 8]), 0.08) for S, _, _ in tracks]
+    cap = cv2.VideoCapture(str(src))
+    i = 0
+    while i < n:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        items = []
+        full = np.zeros(frame.shape[:2], np.float32) if mask_cb else None
+        for t, (S, unc, active) in enumerate(tracks):
+            if not active[i]:
+                continue
+            polys = [track_polygon(S, unc, j, base) for j in range(max(0, i - pad), min(n, i + pad + 1))
+                     if active[j]]
+            glitch = tracks[t].extra.get(i)
+            if glitch is not None:
+                polys.append(face_polygon(glitch[:5], glitch[5:], 1 + base))
+            face = float(sizes[t][i])
+            mask, box = build_mask_poly(frame.shape, polys, max(1.0, face * float(settings.get("feather", 6)) / 100)
+                                        if float(settings.get("feather", 6)) > 0 else 0)
+            if box is None:
+                continue
+            m_ = 1 + margin_for(base, unc[i])
+            items.append({"mask": mask, "box": box, "face": face, "anchor": (S[i, 0], S[i, 1]),
+                          "sticker_ell": (S[i, 0], S[i, 1], S[i, 2] * m_, S[i, 3] * m_, math.degrees(S[i, 4]))})
+            if full is not None:
+                x0, y0, x1, y1 = box
+                full[y0:y1, x0:x1] = np.maximum(full[y0:y1, x0:x1], mask)
+        if mask_cb:
+            mask_cb(i, frame, full)
+        writer.send(np.ascontiguousarray(renderer.apply_head(frame, items) if items else frame))
+        i += 1
+        if i % 10 == 0:
+            p(0.6 + 0.38 * i / n, f"Rendering {i}/{n}")
+    cap.release()
 
 
 def render_head(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
@@ -771,12 +975,18 @@ def render_head(src, n, tracks, settings, renderer, writer, p, mask_cb=None):
             face = float(sizes[t][i])
             feather = max(1.0, face * float(settings.get("feather", 6)) / 100)
             M = HM.HeadSegmenter.crop_transform(S[i, :5])
-            mask, box, fb = HM.head_mask(prob, M, raw, frame.shape, dilate, feather)
-            if fb or mask is None:  # unreliable segmentation: oval for this face on this frame
+            mask, box, fb = HM.head_mask(prob, M, raw, frame.shape, dilate, feather,
+                                         safe_poly=track_polygon(S, unc, i, 0.0))
+            glitch = tracks[t].extra.get(i)
+            if glitch is not None and not (fb or mask is None):
+                gm, gb = build_mask_poly(frame.shape, [face_polygon(glitch[:5], glitch[5:], 1 + base)], feather)
+                mask, box = merge_masks(mask, box, gm, gb)
+            if fb or mask is None:  # unreliable segmentation: exact face outline for this frame
                 fallback += 1
-                e = (raw[0], raw[1], raw[2] * (1 + margin_for(base, unc[i])),
-                     raw[3] * (1 + margin_for(base, unc[i])), math.degrees(raw[4]))
-                mask, box = build_mask(frame.shape, [e], int(feather))
+                polys = [track_polygon(S, unc, i, base)]
+                if glitch is not None:
+                    polys.append(face_polygon(glitch[:5], glitch[5:], 1 + base))
+                mask, box = build_mask_poly(frame.shape, polys, feather)
                 if box is None:
                     continue
             m_ = 1 + margin_for(base, unc[i])
@@ -849,6 +1059,8 @@ def preview(src, settings):
     base = settings.get("margin", 25) / 100
     if settings.get("mask") == "head":
         return _preview_head(src, samples, settings, renderer, base)
+    if settings.get("mask", "face") == "face":
+        return _preview_face(samples, settings, renderer, base)
     images = []
     for idx, frame, faces in samples:
         ells = []
@@ -857,6 +1069,24 @@ def preview(src, settings):
             ells.append((cx, cy, a * (1 + base), b * (1 + base), math.degrees(th)))
         raw = [2 * max(face_to_ellipse(f)[2:4]) for f in faces]
         images.append(renderer.apply(frame, ells, ells, max(raw) if raw else None))
+    return images
+
+
+def _preview_face(samples, settings, renderer, base):
+    images = []
+    for idx, frame, faces in samples:
+        items = []
+        for f in faces:
+            e = face_to_ellipse(f)
+            face = 2 * max(e[2], e[3])
+            fe = float(settings.get("feather", 6))
+            mask, box = build_mask_poly(frame.shape, [face_polygon(e, face_shape(f, e), 1 + base)],
+                                        max(1.0, face * fe / 100) if fe > 0 else 0)
+            if box is None:
+                continue
+            items.append({"mask": mask, "box": box, "face": face, "anchor": (e[0], e[1]),
+                          "sticker_ell": (e[0], e[1], e[2] * (1 + base), e[3] * (1 + base), math.degrees(e[4]))})
+        images.append(renderer.apply_head(frame, items) if items else frame.copy())
     return images
 
 
@@ -885,7 +1115,8 @@ def _preview_head(src, samples, settings, renderer, base):
             face = 2 * r
             feather = max(1.0, face * float(settings.get("feather", 6)) / 100)
             dilate = float(settings.get("edge_margin_px", 6)) + base * r
-            mask, box, fb = HM.head_mask(_PREVIEW_PROBS[pk], M, e, frame.shape, dilate, feather)
+            mask, box, fb = HM.head_mask(_PREVIEW_PROBS[pk], M, e, frame.shape, dilate, feather,
+                                         safe_poly=face_polygon(e, face_shape(f, e)))
             if fb or mask is None:
                 mask, box = build_mask(frame.shape, [(e[0], e[1], e[2] * (1 + base), e[3] * (1 + base),
                                                       math.degrees(e[4]))], int(feather))
@@ -917,7 +1148,7 @@ def main(argv=None):
                     help="motion padding: also cover the face position +-N frames")
     ap.add_argument("--crf", type=int, default=cfg["crf"], help="output quality, 14-28 (lower=better)")
     ap.add_argument("--mask", choices=MASKS, default=cfg["mask"],
-                    help="oval = face oval; head = exact hair + face cutout (slower)")
+                    help="face = exact face outline (default); head = hair + face cutout (slower); oval = legacy oval")
     ap.add_argument("--edge-margin-px", type=float, default=cfg["edge_margin_px"],
                     help="head mode: grow the cutout by this many pixels")
     a = ap.parse_args(argv)

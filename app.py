@@ -39,7 +39,7 @@ class Settings(BaseModel):
     feather: float = 6
     pad_frames: int = 2
     crf: int = 18
-    mask: str = "oval"
+    mask: str = "face"
     edge_margin_px: float = 6
 
 

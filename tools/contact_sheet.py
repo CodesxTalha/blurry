@@ -63,8 +63,8 @@ def main():
             act = [S for S, _, a in tracks if a[idx]]
             if not act:
                 continue
-            ell = act[0][idx, 5:]
-            o = A.grab_frame(SUITE / f"{clip}_oval_pixelate.mp4", idx)
+            ell = act[0][idx, 5:10]
+            o = A.grab_frame(SUITE / f"{clip}_face_pixelate.mp4", idx)
             h = A.grab_frame(SUITE / f"{clip}_head_pixelate.mp4", idx)
             src = A.grab_frame(ROOT / "test" / f"{clip}.mp4", idx)
             if o is None or h is None or src is None:
@@ -73,9 +73,9 @@ def main():
             zo, zh = zoom_at(o, border_point(src, o, ell, d)), zoom_at(h, border_point(src, h, ell, d))
             fo, fh = fit(o), fit(h)
             zs = fo.shape[0] // 2  # two square zooms stacked = one frame tall
-            zcol = np.vstack([label(cv2.resize(zo, (zs, zs), interpolation=cv2.INTER_NEAREST), "oval border 4x"),
+            zcol = np.vstack([label(cv2.resize(zo, (zs, zs), interpolation=cv2.INTER_NEAREST), "face border 4x"),
                               label(cv2.resize(zh, (zs, fo.shape[0] - zs), interpolation=cv2.INTER_NEAREST), "head border 4x")])
-            rows.append(np.hstack([label(fo, f"{clip} #{idx}  OVAL"), label(fh, f"{clip} #{idx}  HEAD"), zcol]))
+            rows.append(np.hstack([label(fo, f"{clip} #{idx}  FACE OUTLINE"), label(fh, f"{clip} #{idx}  HEAD"), zcol]))
     width = max(r.shape[1] for r in rows)
     rows = [np.pad(r, ((0, 0), (0, width - r.shape[1]), (0, 0))) for r in rows]
     # two sheets so the images stay readable
@@ -101,10 +101,10 @@ def edges_sheet():
         act = [S for S, _, a in tracks if a[idx]]
         if not act:
             continue
-        ell = act[0][idx, 5:]
+        ell = act[0][idx, 5:10]
         src = A.grab_frame(ROOT / "test" / f"{clip}.mp4", idx)
         tiles = []
-        for name in ("oval_pixelate", "head_pixelate", "head_solid"):
+        for name in ("face_pixelate", "head_pixelate", "face_solid"):
             f = SUITE / f"{clip}_{name}.mp4"
             if not f.exists():
                 continue

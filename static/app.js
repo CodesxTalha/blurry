@@ -64,12 +64,12 @@ function applySettingsToUI() {
   SLIDERS.forEach((id) => { $("#" + id).value = s[id]; paintSlider(id); });
   $$(".effect").forEach((b) => b.setAttribute("aria-checked", b.dataset.effect === s.effect));
   $$(".control[data-for]").forEach((c) => show(c, c.dataset.for === s.effect));
-  const mask = s.mask || "oval";
+  const mask = s.mask === "oval" ? "face" : (s.mask || "face");
   $$("#mask-seg button").forEach((b) => b.setAttribute("aria-checked", b.dataset.mask === mask));
   $$(".control[data-mask-for]").forEach((c) => show(c, c.dataset.maskFor === mask));
   $("#mask-note").textContent = mask === "head"
-    ? "Follows the exact outline of hair and face, cut at the chin. Slower to export."
-    : "A smooth oval over each face. Fastest.";
+    ? "Hair + face, following the exact outline of the hair, cut at the chin. Slower to export."
+    : "Exactly the face: jaw, chin, cheeks and forehead up to the hairline.";
   const known = $$("#swatches button").some((b) => b.dataset.color.toLowerCase() === s.color.toLowerCase());
   $$("#swatches button").forEach((b) => b.setAttribute("aria-checked", b.dataset.color.toLowerCase() === s.color.toLowerCase()));
   $(".custom-color").classList.toggle("active", !known);

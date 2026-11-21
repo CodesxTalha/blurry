@@ -23,10 +23,9 @@ OUT = ROOT / "test" / "out" / "suite"
 CLIPS = ["input", "profile", "dark", "motion"]
 STRONG = 0.8  # BlazeFace scores real (uncovered) faces 0.9+; covered heads score ~0.5-0.6
 SETTINGS = dict(A.DEFAULTS, margin=0, feather=0, block_size=10, pad_frames=0)
-PLAN = ([(c, "oval", "pixelate") for c in CLIPS] +
+PLAN = ([(c, "face", "pixelate") for c in CLIPS] +
         [(c, "head", "pixelate") for c in CLIPS] +
-        [("input", "head", e) for e in ("blur", "solid", "sticker")] +
-        [("dark", "head", e) for e in ("blur", "solid", "sticker")])
+        [(c, "face", e) for c in ("input", "dark") for e in ("blur", "solid", "sticker")])
 
 
 class Blaze:
@@ -65,9 +64,21 @@ def run(clip, mask, effect, blaze):
     src = ROOT / "test" / f"{clip}.mp4"
     out = OUT / f"{clip}_{mask}_{effect}.mp4"
     s = dict(SETTINGS, mask=mask, effect=effect)
-    cov = {"frames": 0, "strict": 0, "face": 0, "miss": []}
+    cov = {"frames": 0, "strict": 0, "face": 0, "miss": [], "ol_frames": 0, "ol_ok": 0, "ol_miss": []}
+    track = A.load_or_detect(src, OUT / f"{clip}.track.json")[0]
 
     def cb(i, frame, m):
+        # outline check: every face-outline point the pipeline detected (jaw, chin, cheeks,
+        # forehead line, nose) must be inside the rendered mask
+        H, W = m.shape
+        dets = [f for f in track["frames"][i] if f["src"] == "landmarker"]
+        if dets:
+            cov["ol_frames"] += 1
+            ok = all(m[int(min(max(y, 0), H - 1)), int(min(max(x, 0), W - 1))] >= 0.5
+                     for f in dets for x, y in f["pts"])
+            cov["ol_ok"] += ok
+            if not ok:
+                cov["ol_miss"].append(i)
         faces = blaze(frame)
         if not faces:
             return
@@ -104,6 +115,8 @@ def run(clip, mask, effect, blaze):
             "blaze_max": round(top, 2), "blaze_strong": strong,
             "face_cov": pct(cov["face"]), "strict_cov": pct(cov["strict"]), "gt_frames": cov["frames"],
             "miss_frames": cov["miss"][:10], "fallback": stats["fallback"],
+            "outline_cov": round(100 * cov["ol_ok"] / cov["ol_frames"], 2) if cov["ol_frames"] else 100.0,
+            "outline_miss": cov["ol_miss"][:10],
             "fps": round(stats["frames"] / secs, 1), "cached_track": stats["cached"]}
 
 
@@ -122,11 +135,11 @@ def main():
         print(json.dumps(r), flush=True)
         rows.append(r)
     (OUT / "results.json").write_text(json.dumps(rows, indent=1))
-    print("\n| clip | mask | effect | YuNet hits | BlazeFace >=0.8 | BlazeFace max | face cov % | oval fallbacks | fps |")
+    print("\n| clip | mask | effect | outline cov % | face cov % | YuNet hits | BlazeFace >=0.8 | oval fallbacks | fps |")
     print("|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print(f"| {r['clip']} | {r['mask']} | {r['effect']} | {r['yunet_hits']} | {r['blaze_strong']} | {r['blaze_max']} "
-              f"| {r['face_cov']} | {r['fallback']} | {r['fps']} |")
+        print(f"| {r['clip']} | {r['mask']} | {r['effect']} | {r['outline_cov']} | {r['face_cov']} | {r['yunet_hits']} "
+              f"| {r['blaze_strong']} | {r['fallback']} | {r['fps']} |")
 
 
 if __name__ == "__main__":
