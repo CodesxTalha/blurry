@@ -53,9 +53,14 @@ def zoom_at(img, pt, z=4, size=80):
     return cv2.resize(img[y0:y0 + size, x0:x0 + size], (size * z, size * z), interpolation=cv2.INTER_NEAREST)
 
 
+CLIPS = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--clips=")),
+             ["input", "profile", "dark", "motion"])
+TAG = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--tag=")), "")
+
+
 def main():
     rows = []
-    for clip in ["input", "profile", "dark", "motion"]:
+    for clip in CLIPS:
         data = json.loads((SUITE / f"{clip}.track.json").read_text())
         tracks = A.clean(data)
         n = len(data["frames"])
@@ -83,19 +88,21 @@ def main():
     for k, part in enumerate((rows[:half], rows[half:]), 1):
         hmax = max(r.shape[0] for r in part)
         part = [np.pad(r, ((0, hmax - r.shape[0]), (0, 0), (0, 0))) for r in part]
-        p = SUITE / f"contact_oval_vs_head_{k}.jpg"
+        p = SUITE / f"contact{TAG}_face_vs_head_{k}.jpg"
         cv2.imwrite(str(p), np.vstack(part), [cv2.IMWRITE_JPEG_QUALITY, 90])
         print(p)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and "--edges" not in sys.argv:
     main()
 
 
 def edges_sheet():
     """Large border close-ups: oval vs head (pixelate), plus head solid fill to show the cutout shape."""
     rows = []
-    for clip, idx in [("input", 45), ("input", 255), ("motion", 165), ("dark", 45), ("profile", 165)]:
+    pairs = [("input", 45), ("input", 255), ("motion", 165), ("dark", 45), ("profile", 165)] if not TAG else \
+        [(c, f) for c in CLIPS for f in (100, 200)]
+    for clip, idx in pairs:
         data = json.loads((SUITE / f"{clip}.track.json").read_text())
         tracks = A.clean(data)
         act = [S for S, _, a in tracks if a[idx]]
@@ -112,7 +119,7 @@ def edges_sheet():
             pt = border_point(src, img, ell, (0.6, -0.8))
             tiles.append(label(zoom_at(img, pt, z=4, size=90), f"{clip} #{idx} {name.replace('_', ' ')} 4x"))
         rows.append(np.hstack(tiles + [np.zeros_like(tiles[0])] * (3 - len(tiles))))
-    p = SUITE / "contact_edges_zoom.jpg"
+    p = SUITE / f"contact{TAG}_edges_zoom.jpg"
     cv2.imwrite(str(p), np.vstack(rows), [cv2.IMWRITE_JPEG_QUALITY, 92])
     print(p)
 

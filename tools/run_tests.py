@@ -122,7 +122,13 @@ def run(clip, mask, effect, blaze):
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    plan = [p for p in PLAN if all(a in p for a in sys.argv[1:])]
+    args = sys.argv[1:]
+    clips = next((a.split("=", 1)[1].split(",") for a in args if a.startswith("--clips=")), None)
+    args = [a for a in args if not a.startswith("--clips=")]
+    base = PLAN if clips is None else (
+        [(c, m, "pixelate") for c in clips for m in ("face", "head")] +
+        [(c, "face", e) for c in clips for e in ("blur", "solid", "sticker")])
+    plan = [p for p in base if all(a in p for a in args)]
     blaze = Blaze()
     for clip in sorted({p[0] for p in plan}):  # detection once per clip, timed separately
         t = time.time()

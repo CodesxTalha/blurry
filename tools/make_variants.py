@@ -54,5 +54,6 @@ def motion(f, i, fps, rng):
 
 if __name__ == "__main__":
     src = Path(sys.argv[1])
-    make(src, src.with_name("dark.mp4"), dark)
-    make(src, src.with_name("motion.mp4"), motion)
+    pre = "" if src.stem == "input" else src.stem + "_"
+    make(src, src.with_name(pre + "dark.mp4"), dark)
+    make(src, src.with_name(pre + "motion.mp4"), motion)
