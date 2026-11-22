@@ -70,13 +70,13 @@ function applySettingsToUI() {
   const hs = s.hand_shape || "full";
   show($("#hand-seg"), !!s.hands);
   $$("#hand-seg button").forEach((b) => b.setAttribute("aria-checked", b.dataset.hand === hs));
-  $("#hand-note").textContent = !s.hands ? "Covers every hand, cut at the wrist."
-    : hs === "full" ? "Whole hand: one solid area per hand, steady even when hands move fast."
-    : "Exact fingers: follows each finger and the skin edge. Slower, can flicker on fast moves.";
+  $("#hand-note").textContent = !s.hands ? "Also anonymize hands."
+    : hs === "full" ? "Solid area per hand. Steady on fast motion."
+    : "Follows each finger. Can flicker on fast motion.";
   $$(".control[data-mask-for]").forEach((c) => show(c, c.dataset.maskFor === mask));
   $("#mask-note").textContent = mask === "head"
-    ? "Hair + face, following the exact outline of the hair, cut at the chin. Slower to export."
-    : "Exactly the face: jaw, chin, cheeks and forehead up to the hairline, following the real skin edge.";
+    ? "Hair and face, cut at the chin. Slower."
+    : "The exact face edge, forehead to chin.";
   const known = $$("#swatches button").some((b) => b.dataset.color.toLowerCase() === s.color.toLowerCase());
   $$("#swatches button").forEach((b) => b.setAttribute("aria-checked", b.dataset.color.toLowerCase() === s.color.toLowerCase()));
   $(".custom-color").classList.toggle("active", !known);
@@ -90,8 +90,8 @@ function markPreset() {
   const match = Object.entries(PRESETS).find(([, p]) => Object.entries(p).every(([k, v]) => +s[k] === v));
   $$("#presets button").forEach((b) => b.setAttribute("aria-checked", !!match && b.dataset.preset === match[0]));
   $("#preset-note").textContent = match
-    ? { balanced: "Good for most videos.", strong: "Stronger effect, wider coverage.", max: "Heaviest effect and widest coverage. Safest for fast movement." }[match[0]]
-    : "Custom settings.";
+    ? { balanced: "Recommended for most videos.", strong: "Stronger effect, wider coverage.", max: "Heaviest effect, widest coverage." }[match[0]]
+    : "Custom";
 }
 
 function change(patch, { instant = false } = {}) {
@@ -159,12 +159,12 @@ function uploadFile(file) {
     state.video = data;
     $("#file-name").textContent = data.name;
     $("#file-info").textContent = `${data.width}×${data.height} · ${fmtTime(data.duration)} · ${data.frames.toLocaleString()} frames · ${Math.round(data.fps)} fps`;
-    $("#upload-text").textContent = "Finding faces for the preview...";
+    $("#upload-text").textContent = "Preparing preview...";
     state.frames = []; state.sel = 1;
     await runPreview();
     view("editor");
     $("#process").disabled = false;
-    $("#process-hint").textContent = "Exports a new file. Your original is never changed.";
+    $("#process-hint").textContent = "Creates a new file. The original is not modified.";
   };
   xhr.onerror = () => { view("drop"); showError("Upload failed - is the Blurry app still running?"); };
   xhr.send(fd);
@@ -190,8 +190,8 @@ async function runPreview() {
     showFrame(state.sel);
     const missing = r.frames.filter((f) => !f.face).length;
     $("#preview-note").textContent = missing
-      ? `No face found in ${missing} of ${r.frames.length} sample frames. The full export checks every frame, so this may be fine.`
-      : "Drag the slider on the image to compare. The preview updates as you change settings.";
+      ? `No face in ${missing} of ${r.frames.length} samples. The export checks every frame.`
+      : "Drag across the preview to compare.";
   } catch (err) {
     showError(err.message);
   } finally {
@@ -221,7 +221,10 @@ function showFrame(i) {
   $("#img-before").src = f.before;
   $("#img-after").src = f.after;
   show($("#noface"), !f.face);
-  if (state.video) $("#compare").style.aspectRatio = `${state.video.width} / ${state.video.height}`;
+  if (state.video) {
+    $("#compare").style.aspectRatio = `${state.video.width} / ${state.video.height}`;
+    $("#compare").style.setProperty("--ar", state.video.width / state.video.height);
+  }
 }
 
 $("#compare-range").addEventListener("input", (e) => $("#compare").style.setProperty("--pos", `${e.target.value}%`));
@@ -286,17 +289,17 @@ function showResult(j, seconds) {
   $("#download").href = url + "?download=1";
   $("#download").setAttribute("download", j.output);
   $("#result-status").textContent = s.uncertain
-    ? `${s.uncertain.toLocaleString()} frame(s) where the face was hard to see got extra-wide coverage.`
+    ? `${s.uncertain.toLocaleString()} hard-to-see frames received extra coverage.`
     : "Every face was tracked in every frame.";
   const chips = [
     ["Frames", s.frames.toLocaleString()],
     ["Faces tracked", s.faces],
-    ["Extra-safe frames", s.uncertain.toLocaleString()],
+    ["Extra coverage", s.uncertain.toLocaleString()],
     ["Speed", `${Math.round(s.fps)} fps`],
     ["Took", fmtTime(seconds)],
   ];
   $("#stats").innerHTML = chips.map(([k, v]) => `<div class="stat"><b>${v}</b>${k}</div>`).join("");
-  $("#saved-path").textContent = `Also saved in the outputs folder as ${j.output}`;
+  $("#saved-path").textContent = `Saved to outputs/${j.output}`;
 }
 
 $("#back-to-edit").addEventListener("click", () => view("editor"));

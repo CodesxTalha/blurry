@@ -241,53 +241,6 @@ def hand_mask(pts, frame_shape, skin_prob=None, M=None, interpolated=False, feat
     return np.maximum(mf, soft), (x0, y0, x1, y1)
 
 
-def full_hand_mask(hand_pts, frame_shape, feather_px=0):
-    """Whole-hand mask: each hand's outline (all 21 points) grown to cover the full fingers and
-    the gaps between them, for every hand position given (e.g. this frame +-1).
-    Returns a list of (mask_roi, box, centre, size) - one per separate hand area."""
-    H, W = frame_shape[:2]
-    if not hand_pts:
-        return []
-    allp = np.vstack([np.asarray(p, float) for p in hand_pts])
-    smax = max(hand_size(p) for p in hand_pts)
-    pad = int(0.3 * smax + 3 * feather_px + 6)
-    x0, y0 = int(max(0, allp[:, 0].min() - pad)), int(max(0, allp[:, 1].min() - pad))
-    x1, y1 = int(min(W, allp[:, 0].max() + pad + 1)), int(min(H, allp[:, 1].max() + pad + 1))
-    if x1 <= x0 or y1 <= y0:
-        return []
-    off = np.array([x0, y0], float)
-    m = np.zeros((y1 - y0, x1 - x0), np.uint8)
-    for p in hand_pts:
-        p = np.asarray(p, float)
-        g = 0.16 * hand_size(p)                       # finger thickness + skin beyond the points
-        hull = cv2.convexHull((p - off).astype(np.float32)).reshape(-1, 2)
-        c = hull.mean(0)
-        d = hull - c
-        n = np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-6)[:, None]
-        grown = hull + d / n * g                      # push the outline out by g
-        one = np.zeros_like(m)
-        cv2.fillPoly(one, [np.round(grown * 16).astype(np.int32)], 1, cv2.LINE_8, 4)
-        k = 2 * int(round(g * 0.6)) + 1
-        one = cv2.dilate(one, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))  # round the corners
-        m |= one
-    out = []
-    n_lab, lab, stats, cents = cv2.connectedComponentsWithStats(m, connectivity=8)
-    for k in range(1, n_lab):
-        part = (lab == k).astype(np.uint8)
-        part = cv2.dilate(part, np.ones((3, 3), np.uint8))
-        pf = part.astype(np.float32)
-        if feather_px >= 2:
-            kf = 2 * int(round(feather_px)) + 1
-            soft = cv2.GaussianBlur(cv2.dilate(part, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kf, kf))).astype(np.float32),
-                                    (0, 0), feather_px / 2)
-        else:
-            soft = cv2.GaussianBlur(pf, (0, 0), 0.7)
-        bx, by, bw, bh = stats[k, :4]
-        size = float(np.hypot(bw, bh)) * 0.6
-        out.append((np.maximum(pf, soft), (x0, y0, x1, y1), (x0 + cents[k][0], y0 + cents[k][1]), size))
-    return out
-
-
 def grown_hull_into(m, pts, off=(0, 0)):
     """Draw one whole-hand area (outline of the 21 points pushed out to cover fingers) into m."""
     p = np.asarray(pts, float) - np.asarray(off, float)

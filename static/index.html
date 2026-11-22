@@ -3,248 +3,257 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>Blurry</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%235b5bd6'/><g fill='white'><rect x='8' y='8' width='6' height='6'/><rect x='18' y='8' width='6' height='6' opacity='.6'/><rect x='8' y='18' width='6' height='6' opacity='.6'/><rect x='18' y='18' width='6' height='6'/></g></svg>">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%236d6af8'/><g fill='white'><rect x='8' y='8' width='6' height='6'/><rect x='18' y='8' width='6' height='6' opacity='.55'/><rect x='8' y='18' width='6' height='6' opacity='.55'/><rect x='18' y='18' width='6' height='6'/></g></svg>">
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-      <span class="name">blurry</span>
+      <span class="name">Blurry</span>
     </div>
     <ol class="steps" aria-label="Progress">
-      <li data-step="1" class="active"><b>1</b> Add video</li>
-      <li data-step="2"><b>2</b> Adjust</li>
-      <li data-step="3"><b>3</b> Export</li>
+      <li data-step="1" class="active"><b>1</b><span>Import</span></li>
+      <li data-step="2"><b>2</b><span>Adjust</span></li>
+      <li data-step="3"><b>3</b><span>Export</span></li>
     </ol>
     <span class="local-badge" title="Everything runs on this computer. Nothing is uploaded to the internet.">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.3 8 11 4.6-1.7 8-6 8-11V5l-8-3Z"/></svg>
-      100% local
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.6 3 8.6 7 10 4-1.4 7-5.4 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+      Offline &middot; on-device
     </span>
   </header>
 
   <main class="layout">
-    <!-- ============ STAGE ============ -->
+    <!-- ===================== STAGE ===================== -->
     <section class="stage" aria-live="polite">
 
-      <!-- Empty state: drop zone -->
+      <!-- Import -->
       <label id="dropzone" class="dropzone" for="file-input">
         <input id="file-input" type="file" accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.m4v" hidden>
         <div class="dz-icon" aria-hidden="true">
-          <svg viewBox="0 0 48 48"><rect x="6" y="10" width="36" height="28" rx="5"/><path d="M21 19v10l8-5-8-5Z" class="fill"/></svg>
+          <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
         </div>
-        <h1>Drop a video to anonymize faces</h1>
-        <p>or <span class="link">browse your files</span> &middot; MP4, MOV, MKV, WEBM, AVI</p>
-        <p class="hint">Faces are found automatically. You'll see a preview before anything is exported.</p>
+        <h1>Import a video</h1>
+        <p>Drag &amp; drop a file here, or <span class="link">browse</span></p>
+        <p class="formats">MP4 &middot; MOV &middot; MKV &middot; WEBM &middot; AVI</p>
       </label>
 
-      <!-- Upload progress -->
-      <div id="uploading" class="card center hidden">
+      <!-- Uploading -->
+      <div id="uploading" class="panel-card center hidden">
         <div class="spinner"></div>
         <p id="upload-text">Uploading...</p>
         <div class="bar"><span id="upload-bar"></span></div>
       </div>
 
-      <!-- Editor: before/after preview -->
+      <!-- Editor -->
       <div id="editor" class="hidden">
-        <div class="file-chip">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9v6l5-3-5-3Z" class="fill"/></svg>
+        <div class="file-bar">
           <div class="file-meta">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3V9Z"/></svg>
             <strong id="file-name">video</strong>
             <span id="file-info"></span>
           </div>
-          <button id="change-video" class="btn ghost small" type="button">Change video</button>
+          <button id="change-video" class="btn ghost sm" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6M20 20v-6h-6"/><path d="M5 15a7 7 0 0 0 12.6 2M19 9A7 7 0 0 0 6.4 7"/></svg>
+            Replace
+          </button>
         </div>
 
-        <div class="compare" id="compare">
-          <img id="img-before" alt="Original frame">
-          <img id="img-after" alt="Anonymized frame">
-          <div class="compare-line" id="compare-line"><span class="compare-knob" aria-hidden="true">
-            <svg viewBox="0 0 24 24"><path d="M9 6 3 12l6 6M15 6l6 6-6 6"/></svg></span></div>
-          <span class="tag left">Original</span>
-          <span class="tag right">Anonymized</span>
-          <input id="compare-range" type="range" min="0" max="100" value="50" aria-label="Drag to compare original and anonymized">
-          <div class="compare-loading hidden" id="preview-loading"><div class="spinner small"></div></div>
-          <div class="noface hidden" id="noface">No face found in this frame</div>
+        <div class="canvas">
+          <div class="compare" id="compare">
+            <img id="img-before" alt="Original frame">
+            <img id="img-after" alt="Anonymized frame">
+            <div class="compare-line" id="compare-line"><span class="compare-knob" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="m9 7-5 5 5 5M15 7l5 5-5 5"/></svg></span></div>
+            <span class="tag left">Original</span>
+            <span class="tag right">Anonymized</span>
+            <input id="compare-range" type="range" min="0" max="100" value="50" aria-label="Drag to compare original and anonymized">
+            <div class="compare-loading hidden" id="preview-loading"><div class="spinner xs"></div><span>Updating</span></div>
+            <div class="noface hidden" id="noface">No face found in this frame</div>
+          </div>
         </div>
 
-        <div class="thumbs" id="thumbs" role="tablist" aria-label="Preview frames"></div>
-        <p class="muted small-text" id="preview-note">Drag the slider on the image to compare. Changes update the preview instantly.</p>
+        <div class="filmstrip">
+          <div class="thumbs" id="thumbs" role="tablist" aria-label="Preview frames"></div>
+          <p class="hint" id="preview-note">Drag across the preview to compare.</p>
+        </div>
       </div>
 
       <!-- Processing -->
-      <div id="processing" class="card hidden">
-        <h2>Anonymizing <span id="proc-name"></span></h2>
+      <div id="processing" class="panel-card hidden">
+        <div class="proc-head">
+          <h2>Exporting <span id="proc-name"></span></h2>
+          <span id="proc-pct">0%</span>
+        </div>
         <div class="big-progress"><span id="proc-bar"></span></div>
-        <div class="proc-row"><strong id="proc-pct">0%</strong><span id="proc-eta" class="muted"></span></div>
+        <div class="proc-row"><span id="proc-eta" class="muted"></span></div>
         <ul class="phases" id="phases">
-          <li data-phase="detect">Finding faces in every frame</li>
-          <li data-phase="clean">Smoothing face tracking</li>
-          <li data-phase="render">Applying the effect</li>
-          <li data-phase="mux">Adding the original audio back</li>
+          <li data-phase="detect">Detecting faces</li>
+          <li data-phase="clean">Tracking</li>
+          <li data-phase="render">Rendering</li>
+          <li data-phase="mux">Adding audio</li>
         </ul>
-        <p class="muted small-text">This runs on your CPU, so longer videos take a while. Your settings are saved for next time.</p>
+        <p class="hint">Runs on your CPU. Your settings are saved for next time.</p>
       </div>
 
       <!-- Result -->
       <div id="result" class="hidden">
         <div class="result-head">
-          <div class="success-dot" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></svg></div>
+          <div class="ok-dot" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></svg></div>
           <div>
-            <h2>Your video is ready</h2>
+            <h2>Export complete</h2>
             <p class="muted" id="result-status"></p>
           </div>
         </div>
-        <video id="result-video" controls playsinline></video>
+        <div class="canvas"><video id="result-video" controls playsinline></video></div>
         <div class="stats" id="stats"></div>
         <div class="result-actions">
           <a id="download" class="btn primary" download>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>
-            Download video
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14"/></svg>
+            Download
           </a>
-          <button id="back-to-edit" class="btn" type="button">Adjust &amp; re-export</button>
-          <button id="new-video" class="btn ghost" type="button">Start a new video</button>
+          <button id="back-to-edit" class="btn" type="button">Back to editor</button>
+          <button id="new-video" class="btn ghost" type="button">New video</button>
         </div>
-        <p class="muted small-text" id="saved-path"></p>
+        <p class="hint" id="saved-path"></p>
       </div>
 
       <!-- Error -->
       <div id="error" class="alert hidden" role="alert">
-        <strong>Something went wrong</strong>
-        <p id="error-text"></p>
-        <button class="btn small" type="button" id="error-close">Dismiss</button>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>
+        <div class="alert-body">
+          <strong>Something went wrong</strong>
+          <p id="error-text"></p>
+        </div>
+        <button class="btn ghost sm" type="button" id="error-close">Dismiss</button>
       </div>
     </section>
 
-    <!-- ============ SETTINGS PANEL ============ -->
+    <!-- ===================== INSPECTOR ===================== -->
     <aside class="panel" id="panel" aria-label="Settings">
       <div class="panel-scroll">
-        <div class="group">
+
+        <section class="section">
           <h3>Effect</h3>
           <div class="effects" role="radiogroup" aria-label="Effect">
             <button type="button" class="effect" data-effect="pixelate" role="radio">
-              <span class="fx-swatch fx-pixel"></span><span>Pixelate</span></button>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1" class="dim"/><rect x="4" y="13" width="7" height="7" rx="1" class="dim"/><rect x="13" y="13" width="7" height="7" rx="1"/></svg>
+              <span>Pixelate</span></button>
             <button type="button" class="effect" data-effect="blur" role="radio">
-              <span class="fx-swatch fx-blur"></span><span>Blur</span></button>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5c3 3.6 6 7 6 10.5a6 6 0 0 1-12 0c0-3.5 3-6.9 6-10.5Z"/><path d="M9.5 15a2.5 2.5 0 0 0 2.5 2.5" class="dim"/></svg>
+              <span>Blur</span></button>
             <button type="button" class="effect" data-effect="solid" role="radio">
-              <span class="fx-swatch fx-solid"></span><span>Solid</span></button>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3" class="fill"/></svg>
+              <span>Solid</span></button>
             <button type="button" class="effect" data-effect="sticker" role="radio">
-              <span class="fx-swatch fx-sticker"></span><span>Sticker</span></button>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 14.5a4 4 0 0 0 6 0M9.5 10h.01M14.5 10h.01"/></svg>
+              <span>Sticker</span></button>
           </div>
-        </div>
 
-        <div class="group">
-          <h3>Shape</h3>
-          <div class="segmented two" id="mask-seg" role="radiogroup" aria-label="Mask shape">
-            <button type="button" data-mask="face">Face outline</button>
-            <button type="button" data-mask="head">Head cutout</button>
-          </div>
-          <p class="muted small-text" id="mask-note"></p>
-          <label class="switch-row" for="hands">
-            <span class="switch-text"><strong>Blur hands too</strong>
-              <span class="muted small-text" id="hand-note">Covers every hand, cut at the wrist.</span></span>
-            <input type="checkbox" id="hands" role="switch">
-            <span class="switch" aria-hidden="true"></span>
-          </label>
-          <div class="segmented two hidden" id="hand-seg" role="radiogroup" aria-label="Hand shape" style="margin-top:10px">
-            <button type="button" data-hand="full">Whole hand</button>
-            <button type="button" data-hand="exact">Exact fingers</button>
-          </div>
-        </div>
-
-        <div class="group">
-          <h3>Privacy level</h3>
-          <div class="segmented" id="presets" role="radiogroup" aria-label="Privacy level">
-            <button type="button" data-preset="balanced">Balanced</button>
-            <button type="button" data-preset="strong">Strong</button>
-            <button type="button" data-preset="max">Maximum</button>
-          </div>
-          <p class="muted small-text" id="preset-note">Fine-tune below - the preview updates as you go.</p>
-        </div>
-
-        <div class="group">
           <div class="control" data-for="pixelate">
-            <div class="control-head"><label for="block_size">Pixel size</label><output id="block_size-out"></output></div>
+            <div class="control-head"><label for="block_size">Block size</label><output id="block_size-out"></output></div>
             <input type="range" id="block_size" min="4" max="40" step="1">
-            <div class="scale"><span>Fine</span><span>Chunky</span></div>
-            <p class="warn hidden" id="pixel-warn">Small pixels can leave faces recognizable.</p>
+            <p class="warn hidden" id="pixel-warn">Small blocks can leave faces recognizable.</p>
           </div>
-
           <div class="control" data-for="blur">
-            <div class="control-head"><label for="blur_strength">Blur strength</label><output id="blur_strength-out"></output></div>
+            <div class="control-head"><label for="blur_strength">Strength</label><output id="blur_strength-out"></output></div>
             <input type="range" id="blur_strength" min="1" max="10" step="0.5">
-            <div class="scale"><span>Soft</span><span>Heavy</span></div>
           </div>
-
           <div class="control" data-for="solid">
-            <div class="control-head"><label>Fill color</label></div>
+            <div class="control-head"><label>Color</label></div>
             <div class="swatches" id="swatches">
               <button type="button" data-color="#000000" style="--c:#000000" aria-label="Black"></button>
               <button type="button" data-color="#ffffff" style="--c:#ffffff" aria-label="White"></button>
               <button type="button" data-color="#6b7280" style="--c:#6b7280" aria-label="Gray"></button>
-              <button type="button" data-color="#5b5bd6" style="--c:#5b5bd6" aria-label="Indigo"></button>
+              <button type="button" data-color="#6d6af8" style="--c:#6d6af8" aria-label="Indigo"></button>
               <button type="button" data-color="#e5484d" style="--c:#e5484d" aria-label="Red"></button>
               <button type="button" data-color="#f5d90a" style="--c:#f5d90a" aria-label="Yellow"></button>
               <label class="custom-color" title="Custom color"><input type="color" id="color"><span>+</span></label>
             </div>
           </div>
-
           <div class="control" data-for="sticker">
-            <div class="control-head"><label>Sticker image</label></div>
+            <div class="control-head"><label>Sticker</label></div>
             <div class="sticker-row">
               <img id="sticker-img" src="" alt="Current sticker">
-              <div>
-                <label class="btn small" for="sticker-input">Upload PNG</label>
+              <div class="sticker-actions">
+                <label class="btn sm" for="sticker-input">Upload PNG</label>
                 <input type="file" id="sticker-input" accept="image/png" hidden>
-                <button type="button" class="btn ghost small" id="sticker-reset">Use default</button>
-                <p class="muted small-text">Transparent PNGs work best. A blur sits underneath, so see-through parts never show the face.</p>
+                <button type="button" class="btn ghost sm" id="sticker-reset">Default</button>
               </div>
             </div>
           </div>
+        </section>
 
+        <section class="section">
+          <h3>Mask</h3>
+          <div class="segmented" id="mask-seg" role="radiogroup" aria-label="Mask shape">
+            <button type="button" data-mask="face">Face outline</button>
+            <button type="button" data-mask="head">Head cutout</button>
+          </div>
+          <p class="hint" id="mask-note"></p>
+        </section>
+
+        <section class="section">
+          <label class="switch-row" for="hands">
+            <span class="switch-text"><span class="row-title">Hands</span>
+              <span class="hint" id="hand-note">Also anonymize hands.</span></span>
+            <input type="checkbox" id="hands" role="switch">
+            <span class="switch" aria-hidden="true"></span>
+          </label>
+          <div class="segmented hidden" id="hand-seg" role="radiogroup" aria-label="Hand shape">
+            <button type="button" data-hand="full">Whole hand</button>
+            <button type="button" data-hand="exact">Exact fingers</button>
+          </div>
+        </section>
+
+        <section class="section">
+          <h3>Privacy level</h3>
+          <div class="segmented three" id="presets" role="radiogroup" aria-label="Privacy level">
+            <button type="button" data-preset="balanced">Balanced</button>
+            <button type="button" data-preset="strong">Strong</button>
+            <button type="button" data-preset="max">Maximum</button>
+          </div>
+          <p class="hint" id="preset-note"></p>
+        </section>
+
+        <section class="section">
+          <h3>Adjust</h3>
           <div class="control">
-            <div class="control-head"><label for="margin">Coverage size</label><output id="margin-out"></output></div>
+            <div class="control-head"><label for="margin">Coverage</label><output id="margin-out"></output></div>
             <input type="range" id="margin" min="0" max="100" step="1">
-            <div class="scale"><span>Exact face</span><span>Generous</span></div>
-            <p class="muted small-text">0 covers just the face outline (forehead to chin). Raise it to also hide hair and ears.</p>
           </div>
-
-          <div class="control" data-mask-for="head">
-            <div class="control-head"><label for="edge_margin_px">Cutout margin</label><output id="edge_margin_px-out"></output></div>
-            <input type="range" id="edge_margin_px" min="0" max="20" step="1">
-            <div class="scale"><span>Tight to hair</span><span>Roomy</span></div>
-          </div>
-
           <div class="control">
             <div class="control-head"><label for="feather">Edge softness</label><output id="feather-out"></output></div>
             <input type="range" id="feather" min="0" max="30" step="1">
-            <div class="scale"><span>Sharp</span><span>Soft</span></div>
           </div>
-        </div>
+          <div class="control" data-mask-for="head">
+            <div class="control-head"><label for="edge_margin_px">Cutout margin</label><output id="edge_margin_px-out"></output></div>
+            <input type="range" id="edge_margin_px" min="0" max="20" step="1">
+          </div>
+        </section>
 
-        <details class="group advanced">
-          <summary>Advanced</summary>
+        <details class="section advanced">
+          <summary><span>Advanced</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></summary>
           <div class="control">
             <div class="control-head"><label for="pad_frames">Motion padding</label><output id="pad_frames-out"></output></div>
             <input type="range" id="pad_frames" min="0" max="6" step="1">
-            <p class="muted small-text">Also covers where the face was a few frames before and after. Raise it for fast head movement.</p>
           </div>
           <div class="control">
-            <div class="control-head"><label for="crf">Video quality</label><output id="crf-out"></output></div>
+            <div class="control-head"><label for="crf">Output quality</label><output id="crf-out"></output></div>
             <input type="range" id="crf" min="14" max="28" step="1">
-            <div class="scale"><span>Best (bigger file)</span><span>Smaller file</span></div>
           </div>
-          <button type="button" class="btn ghost small" id="reset">Reset everything to defaults</button>
+          <button type="button" class="btn ghost sm full" id="reset">Reset to defaults</button>
         </details>
       </div>
 
       <div class="panel-footer">
         <button id="process" class="btn primary block" type="button" disabled>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h12m0 0-5-5m5 5-5 5"/></svg>
-          Anonymize video
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14"/></svg>
+          Export video
         </button>
-        <p class="muted small-text center-text" id="process-hint">Add a video to get started</p>
+        <p class="hint center" id="process-hint">Import a video to get started</p>
       </div>
     </aside>
   </main>
