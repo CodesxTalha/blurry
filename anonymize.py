@@ -318,7 +318,7 @@ def _eye_angle(face):
     return 0.0
 
 
-def _face_points(face):
+def _face_points(face, forehead=0.2):
     """All face points (outline, nose, lips) plus the forehead up to the hairline: the mesh outline
     stops at the upper forehead, so the upper outline points are repeated 20% of the face height
     higher."""
@@ -331,7 +331,7 @@ def _face_points(face):
     hgt = vmax - vmin
     top = v < vmin + 0.45 * hgt
     U = [u, u[top]]
-    V = [v, v[top] - 0.2 * hgt]
+    V = [v, v[top] - forehead * hgt]
     U, V = np.concatenate(U), np.concatenate(V)
     return np.stack([U * c - V * s, U * s + V * c], 1)
 
@@ -343,7 +343,9 @@ def face_shape(face, ell):
     if face.get("src") != "landmarker":
         return np.ones(K_SHAPE)
     cx, cy, a, b, th = ell
-    pts = _face_points(face)
+    # the always-covered contour reaches only a little above the mesh's forehead line; the skin
+    # segmentation (face mode) carries the mask up to the real hairline, so it never spills into hair
+    pts = _face_points(face, forehead=0.06)
     c, s = math.cos(th), math.sin(th)
     dx, dy = pts[:, 0] - cx, pts[:, 1] - cy
     q = np.stack([(dx * c + dy * s) / a, (-dx * s + dy * c) / b], 1)
