@@ -27,3 +27,5 @@ The raw detections are saved as `<output>.track.json`. If no face is found anywh
 
 Tests: `python tools/make_variants.py test/input.mp4` then
 `python tools/run_tests.py` (oval vs head on all test clips: leak check with an independent detector, face-coverage check, speed) and `python tools/contact_sheet.py [--edges]` for side-by-side sheets.
+
+<!-- -->
