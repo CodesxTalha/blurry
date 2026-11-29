@@ -1,0 +1,3 @@
+# Install CUDA-enabled torch and torchvision separately before this file.
+# Use --no-deps to avoid replacing the CUDA builds already supplied by Kaggle.
+facenet-pytorch==2.5.2

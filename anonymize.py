@@ -1,4 +1,4 @@
-"""Blurry: CPU-only face anonymizer for videos.
+"""Blurry: face anonymizer with a CPU fallback and optional CUDA acceleration.
 
 Pipeline (4 passes):
   1. detect  - MediaPipe Face Landmarker (VIDEO mode) on a downscaled copy,
@@ -36,7 +36,7 @@ K_SHAPE = 96  # face contour stored as K radii around the face (so it can be int
 PHI = np.linspace(0, 2 * np.pi, K_SHAPE, endpoint=False)
 DETECT_WIDTH = 640
 YUNET_UNCONFIRMED = 0.8  # min YuNet score for a face the landmarker could not confirm
-TRACK_VERSION = 5
+TRACK_VERSION = 6
 
 MODEL_URLS = {
     "hand_landmarker.task": "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
@@ -493,23 +493,71 @@ def video_info(path):
     return fps, n, w, h
 
 
-def detect_video(path, progress=None):
+def resolve_device(device=None):
+    requested = (device or os.environ.get("BLURRY_DEVICE", "auto")).strip().lower()
+    if requested not in {"auto", "cpu", "cuda"}:
+        raise ValueError("BLURRY_DEVICE must be 'cpu' or 'cuda'")
+    if requested == "cpu":
+        return "cpu"
+    try:
+        import torch
+    except ImportError as exc:
+        if requested == "cuda":
+            raise RuntimeError("BLURRY_DEVICE=cuda requires CUDA-enabled PyTorch") from exc
+        return "cpu"
+    if torch.cuda.is_available():
+        return "cuda"
+    if requested == "cuda":
+        raise RuntimeError("BLURRY_DEVICE=cuda was requested, but torch.cuda.is_available() is false")
+    return "cpu"
+
+
+def get_detector(device="auto", gpu_id=0):
+    device = resolve_device(device)
+    if device == "cpu":
+        return Detector(video_mode=True)
+    from gpu_backend import CudaDetector
+    return CudaDetector(gpu_id)
+
+
+def detect_video(path, progress=None, device=None):
     fps, n_est, w, h = video_info(path)
-    det = Detector(video_mode=True)
+    device = resolve_device(device)
+    if device == "cuda":
+        from gpu_backend import cuda_device_count, detect_video_multi
+        if cuda_device_count() > 1 and n_est > 1:
+            frames = detect_video_multi(path, n_est, progress)
+            return {"version": TRACK_VERSION, "device": device, "fps": fps,
+                    "width": w, "height": h, "frames": frames}
+
+    det = get_detector(device)
     cap = cv2.VideoCapture(str(path))
-    frames = []
-    i = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frames.append(det(frame, int(i * 1000 / fps)))
-        i += 1
-        if progress and i % 10 == 0:
-            progress(min(i / max(n_est, 1), 1.0), f"Detecting faces {i}/{n_est}")
-    cap.release()
-    det.close()
-    return {"version": TRACK_VERSION, "fps": fps, "width": w, "height": h, "frames": frames}
+    frames, i = [], 0
+    batch_size = 8 if device == "cuda" else 1
+    try:
+        while True:
+            batch = []
+            batch_start = i
+            while len(batch) < batch_size:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                batch.append(frame)
+                i += 1
+            if not batch:
+                break
+            if device == "cuda":
+                frames.extend(det.detect_batch(batch))
+            else:
+                frames.extend(det(frame, int((batch_start + offset) * 1000 / fps))
+                              for offset, frame in enumerate(batch))
+            if progress and (i % 10 == 0 or i == n_est):
+                progress(min(i / max(n_est, 1), 1.0), f"Detecting faces {i}/{n_est}")
+    finally:
+        cap.release()
+        det.close()
+    return {"version": TRACK_VERSION, "device": device, "fps": fps,
+            "width": w, "height": h, "frames": frames}
 
 
 def file_signature(path):
@@ -517,15 +565,17 @@ def file_signature(path):
     return {"size": st.st_size, "mtime": int(st.st_mtime)}
 
 
-def load_or_detect(path, track_path, progress=None):
+def load_or_detect(path, track_path, progress=None, device=None):
+    device = resolve_device(device)
     sig = file_signature(path)
     try:
         data = json.loads(Path(track_path).read_text())
-        if data.get("version") == TRACK_VERSION and data.get("source") == sig:
+        if data.get("version") == TRACK_VERSION and data.get("source") == sig \
+                and data.get("device") == device:
             return data, True
     except (OSError, ValueError):
         pass
-    data = detect_video(path, progress)
+    data = detect_video(path, progress, device)
     data["source"] = sig
     Path(track_path).write_text(json.dumps(data, separators=(",", ":")))
     return data, False
@@ -902,6 +952,19 @@ def mux_audio(video_only, source, out):
     subprocess.run(cmd, check=True)
 
 
+def video_encoder(device, crf):
+    if device == "cuda":
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        try:
+            encoders = subprocess.run([ff, "-hide_banner", "-encoders"], check=True,
+                                      capture_output=True, text=True, timeout=15).stdout
+        except (OSError, subprocess.SubprocessError):
+            encoders = ""
+        if "h264_nvenc" in encoders:
+            return "h264_nvenc", ["-preset", "p4", "-cq", str(crf), "-b:v", "0"]
+    return "libx264", ["-crf", str(crf), "-preset", "veryfast"]
+
+
 def process_video(src, out, settings, progress=None, log=print, track_path=None, mask_cb=None):
     """Run all 4 passes. Returns stats dict. Raises NoFaceError if no face is ever found.
     The detection track is cached in track_path (default: next to the output)."""
@@ -910,10 +973,14 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
     out.parent.mkdir(parents=True, exist_ok=True)
     track_path = Path(track_path) if track_path else out.with_suffix(".track.json")
     p = progress or (lambda f, m: None)
+    device = resolve_device()
 
-    data, cached = load_or_detect(src, track_path, lambda f, m: p(0.6 * f, m))
+    face_progress_end = 0.3 if settings.get("hands") else 0.6
+    data, cached = load_or_detect(src, track_path,
+                                  lambda f, m: p(face_progress_end * f, m), device)
     if cached:
         log(f"Reusing detections from {track_path.name}")
+        p(face_progress_end, "Reusing face detections")
     frames = data["frames"]
     n = len(frames)
     detected = sum(1 for f in frames if f)
@@ -924,12 +991,13 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
     if settings.get("hands"):
         import handmask as HK
         face_frames = [[face_to_ellipse(f) for f in fr] for fr in data["frames"]]
+        hand_signature = {**file_signature(src), "face_device": device}
         hframes = HK.load_or_detect_hands(src, Path(str(track_path).replace(".track.json", "") + ".hands.json"),
-                                          model_path(HK.MODEL), file_signature(src),
-                                          lambda f, m: p(0.6 * f, m), face_frames)
+                                          model_path(HK.MODEL), hand_signature,
+                                          lambda f, m: p(0.3 + 0.3 * f, m), face_frames)
         hand_tracks = HK.track_hands(hframes, data["fps"],
                                      0.5 if settings.get("hand_shape", "full") == "full" else 0.3)
-    p(0.6, "Cleaning track")
+    p(0.6, "Tracking")
     tracks = clean(data)
     base = settings.get("margin", 25) / 100
     uncertain = int(sum(1 for i in range(n) if any(u[i] > 0 and a[i] for _, u, a in tracks)))
@@ -937,11 +1005,11 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
     renderer = Renderer(settings, content_box(src, n))
     fps, w, h = data["fps"], data["width"], data["height"]
     tmp = out.with_name(out.stem + ".tmp_video.mp4")
-    writer = imageio_ffmpeg.write_frames(str(tmp), (w, h), fps=fps, codec="libx264",
+    codec, encoder_params = video_encoder(device, int(settings.get("crf", 18)))
+    writer = imageio_ffmpeg.write_frames(str(tmp), (w, h), fps=fps, codec=codec,
                                          pix_fmt_in="bgr24", pix_fmt_out="yuv420p", quality=None,
                                          macro_block_size=1, ffmpeg_log_level="error",
-                                         output_params=["-crf", str(int(settings.get("crf", 18))),
-                                                        "-preset", "veryfast"])
+                                         output_params=encoder_params)
     writer.send(None)
     fallback = 0
     if settings.get("mask") == "head":
@@ -980,7 +1048,7 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
                 p(0.6 + 0.38 * i / n, f"Rendering {i}/{n}")
         cap.release()
     writer.close()
-    p(0.98, "Muxing audio")
+    p(0.98, "Adding audio")
     mux_audio(tmp, src, out)
     tmp.unlink(missing_ok=True)
     elapsed = time.time() - t0
@@ -1257,7 +1325,7 @@ def preview_samples(src):
     key = (str(src),) + tuple(file_signature(src).values())
     if key not in _PREVIEW_CACHE:
         if _PREVIEW_DET is None:
-            _PREVIEW_DET = Detector(video_mode=False)  # kept loaded: repeat previews are fast
+            _PREVIEW_DET = get_detector()  # kept loaded: repeat previews are fast
         _, n, _, _ = video_info(src)
         samples = []
         for idx in sorted({0, max(0, n // 2), max(0, n - 2)}):
@@ -1394,7 +1462,7 @@ def _preview_head(src, samples, settings, renderer, base):
 # ---------------------------------------------------------------- CLI
 def main(argv=None):
     cfg = load_config()
-    ap = argparse.ArgumentParser(description="Anonymize faces in videos (CPU only).")
+    ap = argparse.ArgumentParser(description="Anonymize faces in videos (CPU or CUDA).")
     ap.add_argument("input", nargs="?", help="input video")
     ap.add_argument("--out", help="output video (default: <input>_anon.mp4)")
     ap.add_argument("--batch", help="process every video in this folder into <folder>/done/")

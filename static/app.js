@@ -230,7 +230,7 @@ function showFrame(i) {
 $("#compare-range").addEventListener("input", (e) => $("#compare").style.setProperty("--pos", `${e.target.value}%`));
 
 /* ---------------- process ---------------- */
-const PHASES = [["Detecting", "detect"], ["Reusing", "detect"], ["Cleaning", "clean"], ["Rendering", "render"], ["Muxing", "mux"], ["Done", "done"]];
+const PHASES = [["Detecting", "detect"], ["Finding hands", "detect"], ["Reusing", "detect"], ["Tracking", "clean"], ["Rendering", "render"], ["Adding audio", "mux"], ["Done", "done"]];
 
 function setPanelEnabled(on) {
   $$("#panel input, #panel button").forEach((el) => { el.disabled = !on; });
