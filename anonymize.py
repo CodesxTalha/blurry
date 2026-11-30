@@ -11,14 +11,18 @@ Usage:
   python anonymize.py input.mp4 --effect pixelate --out output.mp4
   python anonymize.py --batch videos/
 """
+import os
+os.environ["MPLBACKEND"] = "Agg"
+
 import argparse
 import json
 import math
-import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -45,6 +49,8 @@ MODEL_URLS = {
                                         "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
     "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
                             "face_landmarker/float16/1/face_landmarker.task",
+    "blaze_face_short_range.tflite": "https://storage.googleapis.com/mediapipe-models/face_detector/"
+                                     "blaze_face_short_range/float16/1/blaze_face_short_range.tflite",
     "face_detection_yunet_2023mar.onnx": "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/"
                                          "models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
 }
@@ -86,11 +92,23 @@ def save_config(cfg):
 
 
 def model_path(name):
+    if name not in MODEL_URLS:
+        known = ", ".join(sorted(MODEL_URLS))
+        raise KeyError(f"Unknown model {name!r}. Known model names: {known}")
     path = MODELS / name
     if not path.exists():
-        MODELS.mkdir(exist_ok=True)
+        MODELS.mkdir(parents=True, exist_ok=True)
+        url = MODEL_URLS[name]
         print(f"Downloading {name} ...")
-        urllib.request.urlretrieve(MODEL_URLS[name], path)
+        fd, temporary_name = tempfile.mkstemp(prefix=f".{name}.", suffix=".part", dir=MODELS)
+        os.close(fd)
+        temporary_path = Path(temporary_name)
+        try:
+            urllib.request.urlretrieve(url, temporary_path)
+            os.replace(temporary_path, path)
+        except Exception as exc:
+            temporary_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Failed to download model from {url} into {MODELS}: {exc}") from exc
     return str(path)
 
 
@@ -524,8 +542,8 @@ def detect_video(path, progress=None, device=None):
     fps, n_est, w, h = video_info(path)
     device = resolve_device(device)
     if device == "cuda":
-        from gpu_backend import cuda_device_count, detect_video_multi
-        if cuda_device_count() > 1 and n_est > 1:
+        from gpu_backend import configured_gpu_count, detect_video_multi
+        if configured_gpu_count() > 1 and n_est >= 300:
             frames = detect_video_multi(path, n_est, progress)
             return {"version": TRACK_VERSION, "device": device, "fps": fps,
                     "width": w, "height": h, "frames": frames}
@@ -952,20 +970,117 @@ def mux_audio(video_only, source, out):
     subprocess.run(cmd, check=True)
 
 
-def video_encoder(device, crf):
-    if device == "cuda":
+class VideoEncodeError(RuntimeError):
+    def __init__(self, codec, stderr):
+        self.codec = codec
+        self.stderr = stderr.strip() or "FFmpeg produced no diagnostic output."
+        super().__init__(f"{codec} encoding failed: {self.stderr}")
+
+
+class RawVideoWriter:
+    def __init__(self, path, size, fps, codec, output_params):
+        self.codec = codec
+        self.stderr_file = tempfile.TemporaryFile()
         ff = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [ff, "-y", "-f", "rawvideo", "-vcodec", "rawvideo", "-s", f"{size[0]}x{size[1]}",
+               "-pix_fmt", "bgr24", "-r", str(fps), "-i", "-", "-an", "-vcodec", codec,
+               "-pix_fmt", "yuv420p", *output_params, "-loglevel", "error", str(path)]
+        self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                        stderr=self.stderr_file)
+
+    def send(self, frame):
+        if frame is None:
+            return
         try:
-            encoders = subprocess.run([ff, "-hide_banner", "-encoders"], check=True,
-                                      capture_output=True, text=True, timeout=15).stdout
-        except (OSError, subprocess.SubprocessError):
-            encoders = ""
-        if "h264_nvenc" in encoders:
+            self.process.stdin.write(np.ascontiguousarray(frame).tobytes())
+        except (BrokenPipeError, OSError) as exc:
+            self._raise_error(exc)
+
+    def _stderr(self):
+        self.stderr_file.flush()
+        self.stderr_file.seek(0)
+        return self.stderr_file.read().decode("utf-8", errors="replace")
+
+    def _raise_error(self, cause=None):
+        if self.process.stdin and not self.process.stdin.closed:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+        self.process.wait()
+        message = self._stderr()
+        self.stderr_file.close()
+        error = VideoEncodeError(self.codec, message)
+        if cause:
+            raise error from cause
+        raise error
+
+    def close(self):
+        if self.process.stdin and not self.process.stdin.closed:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+        returncode = self.process.wait()
+        message = self._stderr()
+        self.stderr_file.close()
+        if returncode:
+            raise VideoEncodeError(self.codec, message)
+
+    def abort(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait()
+        if not self.stderr_file.closed:
+            self.stderr_file.close()
+
+
+@lru_cache(maxsize=32)
+def _nvenc_probe(width, height, crf):
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    params = ["-preset", "p4", "-cq", str(crf), "-b:v", "0"]
+    command = [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+               f"color=c=black:s={width}x{height}:r=30:d=1", "-frames:v", "30",
+               "-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", *params, "-f", "null", "-"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    return result.returncode == 0, result.stderr
+
+
+def video_encoder(device, crf, width, height):
+    requested = os.environ.get("BLURRY_ENCODER", "auto").strip().lower()
+    if requested not in {"auto", "nvenc", "libx264"}:
+        raise ValueError("BLURRY_ENCODER must be 'auto', 'nvenc', or 'libx264'")
+    if requested == "libx264":
+        return "libx264", ["-crf", str(crf), "-preset", "veryfast"]
+    if requested == "nvenc" or (requested == "auto" and device == "cuda"):
+        supported, error = _nvenc_probe(width, height, crf)
+        if supported:
             return "h264_nvenc", ["-preset", "p4", "-cq", str(crf), "-b:v", "0"]
+        if requested == "nvenc":
+            raise RuntimeError(f"BLURRY_ENCODER=nvenc requested, but the test encode failed: {error.strip()}")
     return "libx264", ["-crf", str(crf), "-preset", "veryfast"]
 
 
-def process_video(src, out, settings, progress=None, log=print, track_path=None, mask_cb=None):
+def monotonic_progress_callback(progress):
+    last = [0.0]
+
+    def report(fraction, message):
+        last[0] = max(last[0], min(1.0, float(fraction)))
+        if progress is not None:
+            progress(last[0], message)
+
+    return report
+
+
+def _stage_timing_names():
+    return ("face_detection", "hand_detection", "tracking", "rendering", "encode", "audio_mux")
+
+
+def _process_video_once(src, out, settings, progress=None, log=print, track_path=None, mask_cb=None,
+                        encoder_override=None):
     """Run all 4 passes. Returns stats dict. Raises NoFaceError if no face is ever found.
     The detection track is cached in track_path (default: next to the output)."""
     t0 = time.time()
@@ -988,80 +1103,116 @@ def process_video(src, out, settings, progress=None, log=print, track_path=None,
         raise NoFaceError(f"WARNING: no face detected anywhere in {src.name}. "
                           "Nothing was exported - check the video (lighting, face size).")
     hand_tracks = None
+    hand_detection_seconds = 0.0
     if settings.get("hands"):
         import handmask as HK
         face_frames = [[face_to_ellipse(f) for f in fr] for fr in data["frames"]]
         hand_signature = {**file_signature(src), "face_device": device}
+        hand_detection_started = time.perf_counter()
         hframes = HK.load_or_detect_hands(src, Path(str(track_path).replace(".track.json", "") + ".hands.json"),
                                           model_path(HK.MODEL), hand_signature,
                                           lambda f, m: p(0.3 + 0.3 * f, m), face_frames)
+        hand_detection_seconds = time.perf_counter() - hand_detection_started
+    tracking_started = time.perf_counter()
+    if settings.get("hands"):
         hand_tracks = HK.track_hands(hframes, data["fps"],
                                      0.5 if settings.get("hand_shape", "full") == "full" else 0.3)
     p(0.6, "Tracking")
     tracks = clean(data)
     base = settings.get("margin", 25) / 100
     uncertain = int(sum(1 for i in range(n) if any(u[i] > 0 and a[i] for _, u, a in tracks)))
+    tracking_seconds = time.perf_counter() - tracking_started
 
     renderer = Renderer(settings, content_box(src, n))
     fps, w, h = data["fps"], data["width"], data["height"]
     tmp = out.with_name(out.stem + ".tmp_video.mp4")
-    codec, encoder_params = video_encoder(device, int(settings.get("crf", 18)))
-    writer = imageio_ffmpeg.write_frames(str(tmp), (w, h), fps=fps, codec=codec,
-                                         pix_fmt_in="bgr24", pix_fmt_out="yuv420p", quality=None,
-                                         macro_block_size=1, ffmpeg_log_level="error",
-                                         output_params=encoder_params)
+    encode_started = time.perf_counter()
+    codec, encoder_params = (encoder_override, ["-crf", str(int(settings.get("crf", 18))),
+                                                "-preset", "veryfast"]) if encoder_override else \
+        video_encoder(device, int(settings.get("crf", 18)), w, h)
+    writer = RawVideoWriter(tmp, (w, h), fps, codec, encoder_params)
     writer.send(None)
     fallback = 0
-    if settings.get("mask") == "head":
-        fallback = render_head(src, n, tracks, settings, renderer, writer, p, mask_cb, hand_tracks)
-    elif settings.get("mask", "face") == "face":
-        render_face(src, n, tracks, settings, renderer, writer, p, mask_cb, hand_tracks)
-    else:
-        hseg, hand_state = None, {}
-        if hand_tracks is not None:
-            import headmask as HM
-            hseg = HM.HeadSegmenter(model_path(HM.MODEL))
-        cap = cv2.VideoCapture(str(src))
-        i = 0
-        while i < n:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            ells = frame_ellipses(tracks, i, base, n, int(settings.get("pad_frames", 0)))
-            cur = cur_frame_ellipses(tracks, i, base)
-            raw = [2 * max(S[i, 2], S[i, 3]) for S, _, active in tracks if active[i]]
-            face = max(raw) if raw else None
-            if mask_cb:
-                fe = face or (max(max(e[2], e[3]) for e in ells) * 2 if ells else 0)
-                mask_cb(i, frame, build_mask(frame.shape, ells, int(max(1, fe * float(
-                    settings.get("feather", 6)) / 100)), full=True)[0])
-            frame = renderer.apply(frame, ells, cur, face)
+    render_started = time.perf_counter()
+    try:
+        if settings.get("mask") == "head":
+            fallback = render_head(src, n, tracks, settings, renderer, writer, p, mask_cb, hand_tracks)
+        elif settings.get("mask", "face") == "face":
+            render_face(src, n, tracks, settings, renderer, writer, p, mask_cb, hand_tracks)
+        else:
+            hseg, hand_state = None, {}
             if hand_tracks is not None:
-                hi = hand_items(frame, hand_tracks[i], hseg, settings,
-                                [h for j in range(max(0, i - 1), min(n, i + 2)) for h in hand_tracks[j]],
-                                [S[i, 5:10] for S, _, a in tracks if a[i]], hand_state)
-                if hi:
-                    frame = renderer.apply_head(frame, hi)
-            writer.send(np.ascontiguousarray(frame))
-            i += 1
-            if i % 10 == 0:
-                p(0.6 + 0.38 * i / n, f"Rendering {i}/{n}")
-        cap.release()
+                import headmask as HM
+                hseg = HM.HeadSegmenter(model_path(HM.MODEL))
+            cap = cv2.VideoCapture(str(src))
+            i = 0
+            while i < n:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                ells = frame_ellipses(tracks, i, base, n, int(settings.get("pad_frames", 0)))
+                cur = cur_frame_ellipses(tracks, i, base)
+                raw = [2 * max(S[i, 2], S[i, 3]) for S, _, active in tracks if active[i]]
+                face = max(raw) if raw else None
+                if mask_cb:
+                    fe = face or (max(max(e[2], e[3]) for e in ells) * 2 if ells else 0)
+                    mask_cb(i, frame, build_mask(frame.shape, ells, int(max(1, fe * float(
+                        settings.get("feather", 6)) / 100)), full=True)[0])
+                frame = renderer.apply(frame, ells, cur, face)
+                if hand_tracks is not None:
+                    hi = hand_items(frame, hand_tracks[i], hseg, settings,
+                                    [h for j in range(max(0, i - 1), min(n, i + 2)) for h in hand_tracks[j]],
+                                    [S[i, 5:10] for S, _, a in tracks if a[i]], hand_state)
+                    if hi:
+                        frame = renderer.apply_head(frame, hi)
+                writer.send(np.ascontiguousarray(frame))
+                i += 1
+                if i % 10 == 0:
+                    p(0.6 + 0.38 * i / n, f"Rendering {i}/{n}")
+            cap.release()
+    except BaseException:
+        writer.abort()
+        raise
+    render_wall_seconds = time.perf_counter() - render_started
     writer.close()
+    rendering_seconds = render_wall_seconds
+    encoding_seconds = time.perf_counter() - encode_started
+    audio_started = time.perf_counter()
     p(0.98, "Adding audio")
     mux_audio(tmp, src, out)
+    audio_mux_seconds = time.perf_counter() - audio_started
     tmp.unlink(missing_ok=True)
     elapsed = time.time() - t0
     stats = {"frames": n, "detected": detected, "uncertain": uncertain, "faces": len(tracks),
              "hand_frames": sum(1 for h in hand_tracks if h) if hand_tracks is not None else 0,
              "fps": n / elapsed if elapsed else 0, "seconds": elapsed, "cached": cached,
              "out": str(out), "track": str(track_path), "data": data, "fallback": fallback}
+    stats["timings"] = dict(zip(_stage_timing_names(), (
+        face_detection_seconds, hand_detection_seconds, tracking_seconds,
+        rendering_seconds, encoding_seconds, audio_mux_seconds,
+    )))
     stats["status"] = (f"{n:,} frames, {uncertain:,} uncertain frames covered with wider margin, "
                        f"{stats['fps']:.0f} fps")
     if settings.get("mask") == "head":
         stats["status"] += f", head shape fell back to oval on {fallback:,} face-frames"
+    timing_summary = ", ".join(f"{name}={seconds:.2f}s" for name, seconds in stats["timings"].items())
+    log(f"Stage timings: {timing_summary}")
     p(1.0, "Done")
     return stats
+
+
+def process_video(src, out, settings, progress=None, log=print, track_path=None, mask_cb=None):
+    callback = monotonic_progress_callback(progress)
+    try:
+        return _process_video_once(src, out, settings, callback, log, track_path, mask_cb)
+    except VideoEncodeError as exc:
+        if exc.codec != "h264_nvenc":
+            raise
+        log(f"NVENC failed with FFmpeg stderr: {exc.stderr}. Retrying the full export with libx264.")
+        tmp = Path(out).with_name(Path(out).stem + ".tmp_video.mp4")
+        tmp.unlink(missing_ok=True)
+        return _process_video_once(src, out, settings, callback, log, track_path, mask_cb,
+                                   encoder_override="libx264")
 
 
 def _head_params(S, unc, i, base, settings):

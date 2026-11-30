@@ -1,7 +1,9 @@
 """Optional batched CUDA face detection using facenet-pytorch's MTCNN."""
+import os
+os.environ["MPLBACKEND"] = "Agg"
+
 import hashlib
 import multiprocessing as mp
-import os
 import queue
 import traceback
 import urllib.request
@@ -28,16 +30,36 @@ def cuda_device_count():
     return torch.cuda.device_count() if torch.cuda.is_available() else 0
 
 
-def _weight_path(name):
+def configured_gpu_count():
+    raw = os.environ.get("BLURRY_GPUS", "2")
+    try:
+        limit = int(raw)
+    except ValueError as exc:
+        raise ValueError("BLURRY_GPUS must be a non-negative integer") from exc
+    if limit < 0:
+        raise ValueError("BLURRY_GPUS must be a non-negative integer")
+    return min(cuda_device_count(), limit)
+
+
+def _weight_path(name, package_data=None):
     WEIGHTS.mkdir(parents=True, exist_ok=True)
-    path = WEIGHTS / name
     expected = ASSETS[name]
-    if path.exists():
+
+    def matches(path):
+        if not path.is_file():
+            return False
         content = path.read_bytes()
         digest = hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
-        if digest == expected:
-            return path
-        path.unlink()
+        return digest == expected
+
+    packaged_path = package_data / name if package_data is not None else None
+    if packaged_path is not None and matches(packaged_path):
+        return packaged_path
+
+    path = WEIGHTS / name
+    if matches(path):
+        return path
+    path.unlink(missing_ok=True)
 
     url = f"https://raw.githubusercontent.com/timesler/facenet-pytorch/{SOURCE}/data/{name}"
     temporary_path = WEIGHTS / f".{name}.{os.getpid()}.part"
@@ -59,6 +81,7 @@ class CudaDetector:
     def __init__(self, gpu_id=0):
         try:
             import torch
+            from facenet_pytorch.models import mtcnn as mtcnn_module
             from facenet_pytorch.models.mtcnn import ONet, PNet, RNet
         except ImportError as exc:
             raise RuntimeError(
@@ -70,6 +93,7 @@ class CudaDetector:
 
         self.torch = torch
         self.device = torch.device(f"cuda:{gpu_id}")
+        self.package_data = Path(mtcnn_module.__file__).resolve().parents[1] / "data"
         torch.cuda.set_device(self.device)
         try:
             self.pnet = self._load(PNet, "pnet.pt")
@@ -82,46 +106,46 @@ class CudaDetector:
 
     def _load(self, model_type, filename):
         model = model_type(pretrained=False)
-        state = self.torch.load(_weight_path(filename), map_location="cpu", weights_only=True)
+        state = self.torch.load(_weight_path(filename, self.package_data),
+                                map_location="cpu", weights_only=True)
         model.load_state_dict(state)
         return model.eval().to(self.device)
 
     def detect_batch(self, frames):
         if not frames:
             return []
-        rgb_batch, scales = [], []
-        for frame in frames:
-            h, w = frame.shape[:2]
-            scale = min(1.0, 960 / max(h, w))
-            small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) \
-                if scale < 1 else frame
-            sx, sy = small.shape[1] / w, small.shape[0] / h
-            rgb_batch.append(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
-            scales.append((sx, sy))
-
-        boxes, points = self.detect_face(
-            np.ascontiguousarray(np.stack(rgb_batch)), 12, self.pnet, self.rnet, self.onet,
-            (0.6, 0.7, 0.7), 0.709, self.device,
-        )
         results = []
-        for index, (frame_boxes, frame_points) in enumerate(zip(boxes, points)):
-            detections = []
-            if frame_boxes is not None and len(frame_boxes):
-                sx, sy = scales[index]
-                for box, landmarks in zip(frame_boxes, frame_points):
-                    x0, y0, x1, y1, score = map(float, box[:5])
-                    x0, x1 = max(0.0, x0 / sx), min(frames[index].shape[1], x1 / sx)
-                    y0, y1 = max(0.0, y0 / sy), min(frames[index].shape[0], y1 / sy)
-                    if x1 <= x0 or y1 <= y0:
-                        continue
-                    eyes = [[float(p[0]) / sx, float(p[1]) / sy] for p in landmarks[:2]]
-                    detections.append({
-                        "pts": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
-                        "eyes": eyes,
-                        "conf": score,
-                        "src": "cuda_mtcnn",
-                    })
-            results.append(detections)
+        with self.torch.inference_mode():
+            for frame in frames:
+                h, w = frame.shape[:2]
+                scale = min(1.0, 960 / max(h, w))
+                small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) \
+                    if scale < 1 else frame
+                sx, sy = small.shape[1] / w, small.shape[0] / h
+                rgb = np.ascontiguousarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+                batch_boxes, batch_points = self.detect_face(
+                    rgb, 12, self.pnet, self.rnet, self.onet, (0.6, 0.7, 0.7), 0.709, self.device,
+                )
+                frame_boxes = batch_boxes[0] if len(batch_boxes) else None
+                frame_points = batch_points[0] if len(batch_points) else None
+                detections = []
+                if frame_boxes is not None and len(frame_boxes):
+                    for box, landmarks in zip(frame_boxes, frame_points):
+                        x0, y0, x1, y1, score = map(float, box[:5])
+                        x0, x1 = max(0.0, x0 / sx), min(w, x1 / sx)
+                        y0, y1 = max(0.0, y0 / sy), min(h, y1 / sy)
+                        if x1 <= x0 or y1 <= y0:
+                            continue
+                        eyes = sorted(([float(p[0]) / sx, float(p[1]) / sy] for p in landmarks[:2]),
+                                      key=lambda point: point[0])
+                        top = max(0.0, y0 - 0.25 * (y1 - y0))
+                        detections.append({
+                            "pts": [[x0, top], [x1, top], [x1, y1], [x0, y1]],
+                            "eyes": eyes,
+                            "conf": score,
+                            "src": "cuda_mtcnn",
+                        })
+                results.append(detections)
         return results
 
     def __call__(self, frame, ts_ms=0):
@@ -132,7 +156,25 @@ class CudaDetector:
         self.torch.cuda.empty_cache()
 
 
-def _detect_chunk(video_path, start, stop, gpu_id, batch_size, output_queue):
+def _detect_with_oom_retry(detector, frames, batch_size):
+    results = []
+    offset = 0
+    current_size = batch_size
+    while offset < len(frames):
+        size = min(current_size, len(frames) - offset)
+        try:
+            results.extend(detector.detect_batch(frames[offset:offset + size]))
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower() or size <= 1:
+                raise
+            detector.torch.cuda.empty_cache()
+            current_size = max(1, size // 2)
+            continue
+        offset += size
+    return results, current_size
+
+
+def _detect_chunk(video_path, start, stop, is_last, gpu_id, batch_size, output_queue):
     cap = None
     detector = None
     try:
@@ -141,12 +183,14 @@ def _detect_chunk(video_path, start, stop, gpu_id, batch_size, output_queue):
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise RuntimeError(f"Cannot open video: {video_path}")
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+        for _ in range(start):
+            if not cap.grab():
+                break
         index = start
-        while index < stop:
+        while is_last or index < stop:
             batch_start = index
             batch = []
-            while index < stop and len(batch) < batch_size:
+            while (is_last or index < stop) and len(batch) < batch_size:
                 ok, frame = cap.read()
                 if not ok:
                     break
@@ -154,8 +198,9 @@ def _detect_chunk(video_path, start, stop, gpu_id, batch_size, output_queue):
                 index += 1
             if not batch:
                 break
-            output_queue.put(("batch", gpu_id, batch_start, detector.detect_batch(batch)))
-        output_queue.put(("done", gpu_id, stop, None))
+            detections, batch_size = _detect_with_oom_retry(detector, batch, batch_size)
+            output_queue.put(("batch", gpu_id, batch_start, detections))
+        output_queue.put(("done", gpu_id, index, None))
     except Exception:
         output_queue.put(("error", gpu_id, start, traceback.format_exc()))
     finally:
@@ -165,18 +210,39 @@ def _detect_chunk(video_path, start, stop, gpu_id, batch_size, output_queue):
             detector.close()
 
 
+def _frame_chunks(frame_count, worker_count):
+    chunk_size = (frame_count + worker_count - 1) // worker_count
+    return [(index * chunk_size, min(frame_count, (index + 1) * chunk_size))
+            for index in range(worker_count)]
+
+
+def _ordered_frames(results):
+    if not results:
+        return []
+    frame_total = max(results) + 1
+    missing = [index for index in range(frame_total) if index not in results]
+    if missing:
+        raise RuntimeError(f"CUDA detection returned a gap starting at frame {missing[0]}")
+    return [results[index] for index in range(frame_total)]
+
+
 def detect_video_multi(video_path, frame_count, progress, batch_size=8):
     progress = progress or (lambda fraction, message: None)
-    device_count = min(cuda_device_count(), frame_count)
+    if frame_count <= 0:
+        return []
+    device_count = min(configured_gpu_count(), frame_count)
+    if device_count <= 1:
+        raise RuntimeError("Multi-GPU detection requires at least two configured CUDA devices")
     context = mp.get_context("spawn")
     output_queue = context.Queue()
-    chunk_size = (frame_count + device_count - 1) // device_count
-    chunks = [(i * chunk_size, min(frame_count, (i + 1) * chunk_size)) for i in range(device_count)]
+    chunks = _frame_chunks(frame_count, device_count)
     processes = [
-        context.Process(target=_detect_chunk, args=(video_path, start, stop, gpu_id, batch_size, output_queue))
+        context.Process(target=_detect_chunk,
+                        args=(video_path, start, stop, gpu_id == device_count - 1,
+                              gpu_id, batch_size, output_queue))
         for gpu_id, (start, stop) in enumerate(chunks)
     ]
-    results = [None] * frame_count
+    results = {}
     completed = [0] * device_count
     finished = 0
 
@@ -197,16 +263,20 @@ def detect_video_multi(video_path, frame_count, progress, batch_size=8):
                 finished += 1
                 continue
             for offset, detections in enumerate(payload):
-                results[index + offset] = detections
+                frame_index = index + offset
+                if frame_index in results:
+                    raise RuntimeError(f"CUDA workers returned duplicate frame {frame_index}")
+                results[frame_index] = detections
             completed[gpu_id] += len(payload)
             progress(min(sum(completed) / max(frame_count, 1), 1.0),
                      f"Detecting faces {sum(completed)}/{frame_count} on {device_count} GPUs")
 
         for process in processes:
             process.join()
-        if any(result is None for result in results):
-            raise RuntimeError("CUDA detection did not return results for every video frame")
-        return results
+        frames = _ordered_frames(results)
+        frame_total = len(frames)
+        progress(1.0, f"Detecting faces {frame_total}/{frame_total} on {device_count} GPUs")
+        return frames
     finally:
         for process in processes:
             if process.is_alive():

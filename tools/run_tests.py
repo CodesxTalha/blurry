@@ -8,6 +8,7 @@ Coverage    = on every ORIGINAL frame where BlazeFace finds a face: are its eye/
 
 Usage: python tools/run_tests.py [filter words, e.g. head dark]
 """
+import ast
 import json
 import sys
 import time
@@ -29,13 +30,35 @@ PLAN = ([(c, "face", "pixelate") for c in CLIPS] +
         [(c, "face", e) for c in ("input", "dark") for e in ("blur", "solid", "sticker")])
 
 
+def test_model_urls():
+    used = set()
+    for path in ROOT.rglob("*.py"):
+        if any(part in {".venv", "__pycache__"} for part in path.parts):
+            continue
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id \
+                    if isinstance(node.func, ast.Name) else ""
+                if func == "model_path" and node.args and isinstance(node.args[0], ast.Constant) \
+                        and isinstance(node.args[0].value, str):
+                    used.add(node.args[0].value)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(target, ast.Name) and target.id == "MODEL" for target in targets) \
+                        and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    used.add(node.value.value)
+    missing = used - A.MODEL_URLS.keys()
+    assert not missing, f"Models used without download URLs: {sorted(missing)}"
+
+
 class Blaze:
     def __init__(self, score=0.5):
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
         self.mp = mp
         self.det = vision.FaceDetector.create_from_options(vision.FaceDetectorOptions(
-            base_options=BaseOptions(model_asset_path=str(ROOT / "models" / "blaze_face_short_range.tflite")),
+            base_options=BaseOptions(model_asset_path=A.model_path("blaze_face_short_range.tflite")),
             running_mode=vision.RunningMode.IMAGE, min_detection_confidence=score))
 
     def __call__(self, bgr):
@@ -68,7 +91,7 @@ class Haar:
 
 def yunet_hits(path):
     _, _, w, h = A.video_info(path)
-    y = cv2.FaceDetectorYN.create(str(ROOT / "models" / "face_detection_yunet_2023mar.onnx"), "", (w, h), 0.6)
+    y = cv2.FaceDetectorYN.create(A.model_path("face_detection_yunet_2023mar.onnx"), "", (w, h), 0.6)
     cap, n = cv2.VideoCapture(str(path)), 0
     while True:
         ok, f = cap.read()
@@ -211,6 +234,7 @@ def run(clip, mask, effect, blaze, haar=None, skin=None, hands=False):
 
 
 def main():
+    test_model_urls()
     OUT.mkdir(parents=True, exist_ok=True)
     args = sys.argv[1:]
     clips = next((a.split("=", 1)[1].split(",") for a in args if a.startswith("--clips=")), None)

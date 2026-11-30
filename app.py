@@ -1,9 +1,13 @@
 """Blurry local web app. Run: python app.py  ->  http://127.0.0.1:7860
 A small FastAPI backend around the same pipeline the CLI uses (anonymize.py); the UI lives in static/."""
+import os
+os.environ["MPLBACKEND"] = "Agg"
+
 import base64
 import shutil
 import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -117,16 +121,23 @@ def sticker_image(path: str = ""):
 
 @app.post("/api/preview")
 def preview(req: Req):
-    v = get_video(req.video_id)
-    s = to_settings(req.settings)
-    t = time.time()
-    with preview_lock:
-        samples = A.preview_samples(v["path"])
-        after = A.preview(v["path"], s)
-    return {"ms": int((time.time() - t) * 1000), "frames": [
-        {"index": idx, "time": idx / v["fps"], "face": bool(faces),
-         "before": jpeg_data_url(frame), "after": jpeg_data_url(img)}
-        for (idx, frame, faces), img in zip(samples, after)]}
+    try:
+        v = get_video(req.video_id)
+        s = to_settings(req.settings)
+        t = time.time()
+        with preview_lock:
+            samples = A.preview_samples(v["path"])
+            after = A.preview(v["path"], s)
+        return {"ms": int((time.time() - t) * 1000), "frames": [
+            {"index": idx, "time": idx / v["fps"], "face": bool(faces),
+             "before": jpeg_data_url(frame), "after": jpeg_data_url(img)}
+            for (idx, frame, faces), img in zip(samples, after)]}
+    except HTTPException:
+        traceback.print_exc()
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
 
 
 def run_job(jid, v, s):
@@ -139,25 +150,34 @@ def run_job(jid, v, s):
 
     try:
         with cpu_lock:
-            stats = A.process_video(v["path"], out, s, progress=progress, log=lambda m: None,
+            stats = A.process_video(v["path"], out, s, progress=progress, log=print,
                                     track_path=OUT_DIR / f"{Path(v['path']).stem}.track.json")
         stats.pop("data", None)
         job.update(done=True, progress=1.0, message="Done", stats=stats, output=out.name)
     except A.NoFaceError as e:
-        job.update(done=True, error=str(e))
+        traceback.print_exc()
+        job.update(done=True, error=f"{type(e).__name__}: {e}")
     except Exception as e:  # surface anything unexpected in the UI
-        job.update(done=True, error=f"Processing failed: {e}")
+        traceback.print_exc()
+        job.update(done=True, error=f"{type(e).__name__}: {e}")
 
 
 @app.post("/api/process")
 def process(req: Req):
-    v = get_video(req.video_id)
-    s = to_settings(req.settings)
-    jid = uuid.uuid4().hex[:12]
-    jobs[jid] = {"progress": 0.0, "message": "Starting...", "done": False, "error": None,
-                 "stats": None, "output": None}
-    threading.Thread(target=run_job, args=(jid, v, s), daemon=True).start()
-    return {"job_id": jid}
+    try:
+        v = get_video(req.video_id)
+        s = to_settings(req.settings)
+        jid = uuid.uuid4().hex[:12]
+        jobs[jid] = {"progress": 0.0, "message": "Starting...", "done": False, "error": None,
+                     "stats": None, "output": None}
+        threading.Thread(target=run_job, args=(jid, v, s), daemon=True).start()
+        return {"job_id": jid}
+    except HTTPException:
+        traceback.print_exc()
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
 
 
 @app.get("/api/job/{jid}")

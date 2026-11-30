@@ -18,7 +18,11 @@ async function api(url, body) {
     : body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
   const r = await fetch(url, opts);
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.detail || `Request failed (${r.status})`);
+  if (!r.ok) {
+    const detail = typeof data.detail === "string" ? data.detail
+      : data.detail?.message || data.message;
+    throw new Error(detail || `Request failed (${r.status})`);
+  }
   return data;
 }
 const show = (el, on = true) => el.classList.toggle("hidden", !on);
