@@ -3,6 +3,8 @@ __pycache__/
 test/
 models/
 *.track.json
+*.hands.json
 config.json
 outputs/
 uploads/
+assets/user_*.png
