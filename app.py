@@ -4,6 +4,7 @@ import os
 os.environ["MPLBACKEND"] = "Agg"
 
 import base64
+import hmac
 import shutil
 import threading
 import time
@@ -14,7 +15,7 @@ from pathlib import Path
 import cv2
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -31,6 +32,17 @@ videos = {}            # video id -> {"path", "name", ...info}
 jobs = {}              # job id -> {"progress", "message", "done", "error", "stats", "output"}
 cpu_lock = threading.Lock()      # one full-video job at a time on a laptop CPU
 preview_lock = threading.Lock()  # previews are quick and can run while a job renders
+
+
+@app.middleware("http")
+async def optional_basic_auth(request, call_next):
+    credentials = os.environ.get("BLURRY_AUTH")
+    if credentials:
+        expected = "Basic " + base64.b64encode(credentials.encode("utf-8")).decode("ascii")
+        supplied = request.headers.get("authorization", "")
+        if not hmac.compare_digest(supplied, expected):
+            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Blurry"'})
+    return await call_next(request)
 
 
 class Settings(BaseModel):
