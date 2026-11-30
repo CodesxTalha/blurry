@@ -569,7 +569,7 @@ def detect_video(path, progress=None, device=None):
             else:
                 frames.extend(det(frame, int((batch_start + offset) * 1000 / fps))
                               for offset, frame in enumerate(batch))
-            if progress and (i % 10 == 0 or i == n_est):
+            if progress:
                 progress(min(i / max(n_est, 1), 1.0), f"Detecting faces {i}/{n_est}")
     finally:
         cap.release()
@@ -1091,8 +1091,10 @@ def _process_video_once(src, out, settings, progress=None, log=print, track_path
     device = resolve_device()
 
     face_progress_end = 0.3 if settings.get("hands") else 0.6
+    face_detection_started = time.perf_counter()
     data, cached = load_or_detect(src, track_path,
                                   lambda f, m: p(face_progress_end * f, m), device)
+    face_detection_seconds = time.perf_counter() - face_detection_started
     if cached:
         log(f"Reusing detections from {track_path.name}")
         p(face_progress_end, "Reusing face detections")

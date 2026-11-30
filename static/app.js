@@ -292,9 +292,13 @@ function showResult(j, seconds) {
   $("#result-video").src = url + "?t=" + Date.now();
   $("#download").href = url + "?download=1";
   $("#download").setAttribute("download", j.output);
-  $("#result-status").textContent = s.uncertain
+  const coverage = s.uncertain
     ? `${s.uncertain.toLocaleString()} hard-to-see frames received extra coverage.`
     : "Every face was tracked in every frame.";
+  const timing = s.timings
+    ? ` Face ${fmtTime(s.timings.face_detection)}, hands ${fmtTime(s.timings.hand_detection)}, tracking ${fmtTime(s.timings.tracking)}, render ${fmtTime(s.timings.rendering)}, encode ${fmtTime(s.timings.encode)}, audio ${fmtTime(s.timings.audio_mux)}.`
+    : "";
+  $("#result-status").textContent = coverage + timing;
   const chips = [
     ["Frames", s.frames.toLocaleString()],
     ["Faces tracked", s.faces],
