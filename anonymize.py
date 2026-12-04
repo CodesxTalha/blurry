@@ -580,7 +580,7 @@ def detect_video(path, progress=None, device=None):
 
 def file_signature(path):
     st = os.stat(path)
-    return {"size": st.st_size, "mtime": int(st.st_mtime)}
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
 def load_or_detect(path, track_path, progress=None, device=None):

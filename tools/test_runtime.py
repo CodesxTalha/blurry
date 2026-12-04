@@ -1,7 +1,9 @@
 import base64
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
+from pathlib import Path
 
 import numpy as np
 from starlette.requests import Request
@@ -16,6 +18,18 @@ from tools.run_tests import test_model_urls
 class RuntimeTests(unittest.TestCase):
     def test_model_urls_cover_literal_assets(self):
         test_model_urls()
+
+    def test_file_signature_detects_subsecond_modifications(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "video.mp4"
+            path.write_bytes(b"video")
+            first = A.file_signature(path)
+            stat = os.stat(path)
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 100_000_000))
+            second = A.file_signature(path)
+
+        self.assertEqual(first["size"], second["size"])
+        self.assertNotEqual(first, second)
 
     def test_unknown_model_lists_known_assets(self):
         with self.assertRaisesRegex(KeyError, "Known model names"):
