@@ -1,4 +1,4 @@
-# blurry
+# Blurry
 
 A local face and hand anonymizer for videos. Its CPU backend uses MediaPipe face landmarks; optional CUDA uses MTCNN face boxes and NVENC encoding. MediaPipe hand detection and head segmentation remain on CPU.
 
